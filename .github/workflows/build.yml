@@ -1,7 +1,7 @@
 name: build
 
 # Builds the release firmware on every push/PR to main, and on a version tag
-# (v*) also publishes a GitHub release with the binary attached. CI installs a
+# (v*) also publishes a GitHub release with the images attached. CI installs a
 # current PlatformIO Core, so the committed espressif32 platform builds without
 # the local isolated-core workaround.
 on:
@@ -29,6 +29,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install --upgrade platformio
+          pip install esptool==5.4.0   # merges the factory image (same esptool PlatformIO uses here)
 
       - name: Build (env:sticks3)
         run: pio run -e sticks3
@@ -36,27 +37,57 @@ jobs:
       - name: Compute a slash-safe ref name
         run: echo "SAFE_REF=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
 
-      - name: Stage artifact
+      # Two images, one build for every supported board:
+      #   fud-firmware-<ref>.factory.bin  at 0x0, for a fresh board or one coming from other
+      #     firmware (bootloader, 8 MB partition table, boot_app0 and the app, merged)
+      #   fud-firmware-<ref>.app.bin      at 0x10000, to update a board already running FUD
+      # Offsets and flash settings match what "pio run -t upload" writes.
+      - name: Stage artifacts
         run: |
           mkdir -p dist
-          cp .pio/build/sticks3/firmware.bin "dist/fud-firmware-sticks3-${SAFE_REF}.bin"
+          B=.pio/build/sticks3
+          BOOT_APP0="$HOME/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin"
+          test -f "$BOOT_APP0"
+          cp "$B/firmware.bin" "dist/fud-firmware-${SAFE_REF}.app.bin"
+          esptool --chip esp32s3 merge-bin -o "dist/fud-firmware-${SAFE_REF}.factory.bin" \
+            --flash-mode dio --flash-freq 80m --flash-size 8MB \
+            0x0 "$B/bootloader.bin" 0x8000 "$B/partitions.bin" \
+            0xe000 "$BOOT_APP0" 0x10000 "$B/firmware.bin"
+          # ESP Web Tools manifest, for browser flashers
+          cat > dist/manifest.json <<EOF
+          {
+            "name": "FUD Firmware",
+            "version": "${SAFE_REF}",
+            "new_install_prompt_erase": true,
+            "builds": [
+              { "chipFamily": "ESP32-S3",
+                "parts": [ { "path": "fud-firmware-${SAFE_REF}.factory.bin", "offset": 0 } ] }
+            ]
+          }
+          EOF
+          ls -l dist
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: fud-firmware-sticks3-${{ env.SAFE_REF }}
-          path: dist/*.bin
+          name: fud-firmware-${{ env.SAFE_REF }}
+          path: dist/*
 
       - name: Publish release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: FUD ${{ github.ref_name }}
-          files: dist/*.bin
+          files: dist/*
           body: |
-            Passive counter-surveillance firmware for the M5Stack StickS3
-            (with optional Pingequa RF Pack S3).
+            Passive counter-surveillance firmware for small non-touch screens.
+            One binary runs on the M5Stack StickS3 (optional Pingequa RF Pack S3)
+            and the M5Stack Cardputer ADV (optional Pingequa Hydra RF).
 
-            Flash firmware.bin at offset 0x10000 with esptool, or use
-            pio run -e sticks3 -t upload. Nothing transmits by default.
-            Scans are passive. See the README for full build and flash steps.
+            The same build goes on both boards.
+            - New board, or coming from other firmware: flash the .factory.bin
+              at offset 0x0 (a browser flasher works).
+            - Updating a board that already runs FUD: flash the .app.bin at
+              offset 0x10000, or use pio run -e sticks3 -t upload.
+            Nothing transmits by default. Scans are passive. See the README for
+            full build and flash steps.

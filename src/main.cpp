@@ -26,7 +26,7 @@ static const Board* B=&BOARD_STICKS3;
 // nullptr on a board without a known IR pin: TV-B-Gone then sends nothing.
 IRsend* irTx=nullptr;
 
-#define FUD_VERSION "v0.60b"
+#define FUD_VERSION "v0.61b"
 #include "facevec.h"   // vector Zuse, backported from FUD-Deck (thoughtfix, GPL-3.0)
 
 static const uint16_t AMBER  = 0xFFE0;
@@ -1092,7 +1092,7 @@ template<class G> static void headerL(G& g,const char* title,uint16_t tc=AMBER){
   g.setTextSize(1); g.setFont(&fonts::FreeSansBold9pt7b); g.setTextColor(tc,BG); g.setTextDatum(middle_left);
   battGlyph(g,216,3,M5.Power.getBatteryLevel(),M5.Power.isCharging());
   char r[28]; snprintf(r,sizeof(r),"%s%s%s%s%c",screenLock?"LOCK  ":"",silentMode?"":"TX  ",wd::on?"WD  ":"",muted?"MUTE  ":"",(char)activeRadio);   // TX = Silent OFF, WD = wardriving
-  // Title: if it would run into the markers, drop its tail after a double space ("STATUS  v0.60b").
+  // Title: if it would run into the markers, drop its tail after a double space ("STATUS  v0.61b").
   g.setFont(&fonts::Font2); int room=210-g.textWidth(r)-8; g.setFont(&fonts::FreeSansBold9pt7b);
   char t[32]; snprintf(t,sizeof(t),"%s",title);
   if(g.textWidth(t)+3>room){ char* sp=strstr(t,"  "); if(sp) *sp=0; }

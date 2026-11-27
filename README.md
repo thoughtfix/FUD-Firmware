@@ -351,6 +351,12 @@ one image for both devices. First build pulls M5Unified, NimBLE-Arduino (2.x),
 and IRremoteESP8266. The RF boards are optional; the same binary runs on a bare
 StickS3 or Cardputer ADV with the sub-GHz and 2.4 GHz scanners disabled.
 
+Without building: each release attaches two images that work on both devices.
+`fud-firmware-<version>.factory.bin` goes at offset 0x0 on a new board, or one
+coming from other firmware. Browser flashers take it as is.
+`fud-firmware-<version>.app.bin` goes at 0x10000 to update a board that already
+runs FUD.
+
 On a Cardputer ADV that boots a launcher from its SD card, flashing over USB
 replaces the launcher. Reinstall the launcher afterward if you want it back.
 
