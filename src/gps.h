@@ -1,4 +1,4 @@
-// GPS on the Grove port (Cardputer ADV). Listen only: nothing is ever written to the module.
+// GPS on the Grove port (Cardputer ADV, StickS3). Listen only: nothing is ever written to the module.
 // Finds it on its own: each Grove pin as RX at 115200, 9600 and 38400, 1.6 s per try, without
 // blocking the loop. Once NMEA with a good checksum arrives it stays put. If the data stops for
 // 15 s it starts looking again. Parses RMC (time, date, fix, position, speed) and GGA (quality,

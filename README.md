@@ -8,7 +8,7 @@
 point.)
 
 A wearable surveillance-awareness device. FUD Firmware runs on an M5Stack
-StickS3 (with a Pingequa RF Pack S3) or an M5Stack Cardputer ADV (with a
+StickS3 (with a Pingequa RF Pack S3 or S3-RF924) or an M5Stack Cardputer ADV (with a
 Pingequa Hydra RF), and Zuse (its onboard mascot) watches the airwaves around you
 for cameras, trackers, and active wireless attacks. Wear it or clip it to a bag.
 Zuse is passive by design: no recording, no cloud, no social features. He will
@@ -30,10 +30,10 @@ turns on the matching screen layout, controls, and features.
 | | M5Stack StickS3 | M5Stack Cardputer ADV |
 |---|---|---|
 | Screen | Portrait, two buttons | Landscape, keyboard |
-| RF board (optional) | Pingequa RF Pack S3 | Pingequa Hydra RF |
-| Sub-GHz waterfall | 433 MHz | 433 MHz, plus 915 MHz (902 to 928) |
-| GPS (optional) | No | Any NMEA GPS on the Grove port |
-| SD card | No | Detection log, and opt-in wardriving |
+| RF board (optional) | Pingequa RF Pack S3, or S3-RF924 (adds an SD slot) | Pingequa Hydra RF |
+| Sub-GHz waterfall | 433 MHz, plus 915 MHz (902 to 928) | 433 MHz, plus 915 MHz (902 to 928) |
+| GPS (optional) | Any NMEA GPS on the Grove port | Any NMEA GPS on the Grove port |
+| SD card | With the S3-RF924: detection log, and opt-in wardriving | Detection log, and opt-in wardriving |
 | IR (TV-B-Gone) | Built in | Built in |
 
 The wearable 3D model for this was recently REMOVED from Printables, and is not 
@@ -46,8 +46,8 @@ platform-exclusive licensing to use more open licensing.
 ## RF board additional features
 
 FUD runs on a StickS3 or Cardputer ADV alone, watching WiFi and Bluetooth.
-Attach the Pingequa RF Pack S3 (StickS3) or the Pingequa Hydra RF (Cardputer
-ADV) and Zuse picks up two more radios, and the features that ride on them:
+Attach the Pingequa RF Pack S3 or S3-RF924 (StickS3) or the Pingequa Hydra RF
+(Cardputer ADV) and Zuse picks up two more radios, and the features that ride on them:
 
 - **Sub-GHz 433 MHz (CC1101):** nearby key fobs, tire sensors, remotes, and
   replay attacks, plus a live 433 MHz waterfall.
@@ -55,8 +55,9 @@ ADV) and Zuse picks up two more radios, and the features that ride on them:
   waterfall, and the traffic graph.
 
 Same binary either way. No RF board, these stay off. Board attached, Zuse turns
-them on automatically. On the Cardputer ADV the waterfall also covers the
-902 to 928 MHz band, for the Hydra RF's 915 MHz front end.
+them on automatically. The waterfall also covers the 902 to 928 MHz band, for
+the 915 MHz front end of the Hydra RF and the S3-RF924 (on a 433 MHz board it
+is a weaker picture of the same band).
 
 ## What FUD is (and is not)
 
@@ -142,10 +143,11 @@ everywhere: **Front tap = next, Front hold = select, Side tap = back, Side hold
 = home** (return to scanning).
 
 - **Home:** Front tap opens the log (or, if an alert is up, opens the alert to
-  inspect it). Front hold mutes. Side tap goes to the Status screen. Side hold
+  inspect it). Front hold steps Sound (ON, BTN, MUTE; see Settings). Side tap goes to the Status screen. Side hold
   opens the zoomed, large-text category view.
 - **Status screen:** battery, mute, whether the RF Pack is present, and a menu
-  (Log, Toys, Settings, Clear cache). Front tap moves, Front hold opens. Side
+  (Log, Wardrive, GPS, Toys, Settings; Wardrive and GPS only with that
+  hardware). Front tap moves, Front hold opens. Side
   hold here runs Snooze All. (See below for an explanation of that.)
 - **Lists and menus:** Front tap scrolls, Front hold opens/confirms, Side tap
   backs out.
@@ -169,7 +171,7 @@ antenna this moment: B for Bluetooth, W for WiFi, S for sub-GHz, N for the
 2.4 GHz sweep.
 
 Zuse remembers every setting across reboots: brightness, wake sensitivity,
-volume, mute, the alert filter, Silent, and (on the Cardputer ADV) SD Log.
+Sound, volume, the alert filter, Silent, and (with an SD card) SD Log and Bat Test.
 
 ## Controls (Cardputer ADV)
 <p align="center">
@@ -185,7 +187,7 @@ The keyboard does the same jobs as the StickS3's buttons, one key each. Press
 | Enter | Select, open, confirm |
 | Esc | Back. On Home, opens the Status screen |
 | Q | Home (return to scanning) |
-| M | Mute or unmute |
+| M | Step Sound: ON, BTN, MUTE |
 | A | Acknowledge the current alert. On the Status screen, Snooze All |
 | L | Lock the screen. Any key wakes it |
 | H | Help: every key on one screen |
@@ -196,7 +198,7 @@ along the bottom.
 
 Mute and Snooze All are different on purpose.
 
-- On Mute, Zuse ignores everything: he stays silent and calm no matter what is
+- On Mute (Sound BTN or MUTE), Zuse ignores everything: he stays silent and calm no matter what is
   around, while still detecting and logging in the background, until you unmute.
 - Snooze All baselines where you are right now. Everything already detected is
   marked known and Zuse stops alerting on it, but a genuinely new device still
@@ -262,16 +264,24 @@ Cardputer ADV).
 - **Shake:** Lo, Med, Hi. How much movement wakes the screen (or keeps it on).
   Hi wakes on a gentle pick-up. Lo needs a deliberate shake, so walking around
   with it stays dark. Med is the default.
+- **Sound:** ON, BTN, MUTE. ON plays everything. BTN keeps the button beeps but
+  mutes alerts (the Mute described above). MUTE silences everything, buttons too; detection and
+  logging carry on. Front hold on Home (M on the Cardputer) steps through the same
+  three.
 - **Volume:** MAX, LOUD, MED, LOW, MIN, MUTE. Holding steps down (louder to
   quieter) and wraps from MUTE back to MAX, beeping a preview at each level.
   MED is the default. Remembered across reboots. (This is the loudness of the
-  device's own sounds. It is separate from Mute, which silences alerts entirely
-  while still logging.)
+  device's own sounds. It is separate from Sound, which picks what may make a
+  sound at all.)
 - **Alert Filter:** ALL, MED, HIGH. The minimum-confidence gate described above.
 - **Silent:** ON by default. WiFi scans stay passive: FUD listens and sends no
   probe requests. Turning it OFF shows a warning first, because active probes let
   nearby receivers log the device, and a red TX stays on screen while it is off.
-- **SD Log** (Cardputer ADV): ON by default when a card is in. See below.
+- **SD Log** (when a card was found at boot): ON by default. See below.
+- **Bat Test** (when a card was found at boot): OFF by default. A battery drain log, see
+  below. BT shows on the home screen while it is on.
+- **Clear Cache:** forgets every detection and resets the counters, then goes
+  Home. Your Ignore list and settings are kept.
 - **End of Line:** A tribute. Hold again to stop.
 
 ## Toys
@@ -281,8 +291,8 @@ background scan. Opening one pauses scanning while you use it; Side tap backs ou
 to the Toys menu.
 
 - **Waterfall:** a live scrolling spectrum. Front tap switches band between the
-  2.4 GHz sweep (nRF24) and the 433 MHz sub-GHz band (CC1101), plus 915 MHz on
-  the Cardputer ADV. Needs an RF board. Navy is quiet, then blue, green, yellow
+  2.4 GHz sweep (nRF24), the 433 MHz sub-GHz band and the 915 MHz band
+  (CC1101). Needs an RF board. Navy is quiet, then blue, green, yellow
   and red for more signal. On 2.4 GHz the color is how often a channel is busy.
   On sub-GHz it is signal strength above the noise floor.
 - **SSID Scan:** the WiFi networks around you, strongest first, with channel,
@@ -302,25 +312,30 @@ to the Toys menu.
   straight here from the log: open any trackable entry and choose Find. Note
   that AirTags rotate their Bluetooth address every few minutes, so a locked
   AirTag can drop to "signal lost" and you simply pick it again.
-- **GPS** (Cardputer ADV with a GPS on the Grove port): fix, satellites,
-  position, and the UTC time. FUD only listens to the module and finds its pin
-  and baud rate (115200, 9600, or 38400) on its own. The first fix also sets the
-  clock used by the SD log.
-- **Wardrive** (Cardputer ADV with a GPS and an SD card): a full wardriving
-  mode. See below.
 
-## SD card log and wardriving (Cardputer ADV)
+## GPS, SD card log and wardriving (Cardputer ADV, StickS3 + S3-RF924)
 <p align="center">
   <img src="images/cardputer-hydra-side.jpg" alt="Cardputer ADV on the Hydra RF in a clear case, with the SD slot on the side and the GPS unit behind" width="60%">
 </p>
 
-Both stay on the card. Nothing is uploaded or sent anywhere.
+Both stay on the card. Nothing is uploaded or sent anywhere. Use a FAT32 card
+(most cards up to 32 GB come that way); FUD cannot read exFAT, the usual
+format for larger cards. On the StickS3 the Grove GPS runs from the Stick's
+5V output, which FUD turns on at boot, so a GPS shortens the battery time.
 
+FUD checks for a card once at boot. With no card (or a pack without a slot), SD
+Log, Bat Test and Wardrive are hidden until the next reboot, so put the card in
+before powering on.
+
+- **GPS** (Status > GPS, a GPS on the Grove port): fix, satellites, position,
+  and the UTC time. FUD only listens to the module and finds its pin and baud
+  rate (115200, 9600, or 38400) on its own. The first fix also sets the clock
+  used by the SD log.
 - **SD Log** writes one line per new detection to `/fud/YYYYMMDD.csv` (time,
   category, label, name, MAC, signal, confidence). Times are UTC once GPS has
   set the clock. Before that the file is `/fud/bootNNNN.csv` and times count
   seconds since power-on.
-- **Wardrive** (Toys > Wardrive) is a mode, not a background setting. It warns
+- **Wardrive** (Status > Wardrive, needs a GPS and a card) is a mode, not a background setting. It warns
   first, because the file shows where you went, and runs only while its screen
   is open. Every WiFi network and Bluetooth LE device heard is saved once, with
   its GPS position, to `/fud/wigle_YYYYMMDD_HHMMSS.csv` (WiGLE CSV 1.6, one file
@@ -328,12 +343,22 @@ Both stay on the card. Nothing is uploaded or sent anywhere.
   - Bluetooth and WiFi scans run back to back, about one round every five
     seconds. Sub-GHz and the 2.4 GHz sweep pause.
   - Detection keeps running. Cameras, ALPR (Flock, Raven), drones, hacker
-    devices, and trackers are counted on screen and still alert. A acknowledges
-    an alert without leaving the mode.
+    devices, and trackers are counted on screen and still alert. A (Cardputer)
+    or a double tap (StickS3) acknowledges an alert without leaving the mode.
   - The screen shows the GPS state ("No GPS fix. Not saving." in red), the count
     saved, how many were new in the last minute, and the last name heard.
-  - L locks the screen and wardriving continues. Esc stops it.
+  - L (Cardputer) or both buttons for a second (StickS3) locks the screen and
+    wardriving continues. Esc or Side stops it. The StickS3 shows this
+    screen, the GPS screen and the warning in landscape, like the waterfall.
   - Uploading to WiGLE is up to you.
+- **Bat Test** (Settings) logs the battery to `/fud/battest.csv`: one row a
+  minute, and one the moment USB is pulled or plugged in. Turn it on, unplug,
+  use FUD as usual (or go wardriving), and let it run flat; the last row is the
+  runtime, to the minute. Each row has the battery % and mV, the USB voltage,
+  and what was on at the time (screen, mode, radio, wardrive, GPS fix, Grove
+  5V). The StickS3 reports no battery current, so `bench/tools/battest.py`
+  works out the drain per state from the voltage instead. It reads the file
+  off the card, or over USB with `--port`.
 
 ## Build and flash
 

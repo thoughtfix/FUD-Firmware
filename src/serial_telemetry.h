@@ -51,8 +51,8 @@ static void heapWatch() {
 #endif
 static void dumpState() {
   Serial.println("[state] BEGIN");
-  Serial.printf("[state] fw %s screen=%s radio=%c muted=%d cc=%d nrf=%d\n",
-                FUD_VERSION, MODE_NAMES[mode], activeRadio, muted ? 1 : 0,
+  Serial.printf("[state] fw %s screen=%s radio=%c muted=%d sound=%s cc=%d nrf=%d\n",
+                FUD_VERSION, MODE_NAMES[mode], activeRadio, muted ? 1 : 0, SOUND_NAMES[soundMode],
                 ccPresent ? 1 : 0, nrfPresent ? 1 : 0);
   Serial.printf("[state] display on=%d lock=%d shake=%s bright=%u\n", displayOn ? 1 : 0, screenLock ? 1 : 0, SHAKE_NAMES[shakeIdx], (unsigned)userBright);
   Serial.printf("[state] up=%lus heap=%u min=%u maxblk=%u reset=%d\n",
@@ -118,6 +118,7 @@ static void help() {
   Serial.println("[telem] shot   - screen as RGB332 rows (best-effort)");
   Serial.println("[telem] ver    - firmware version");
   Serial.println("[telem] sdtail [w] [n] - last n lines of the SD log (w = wardrive file), printed by the scan task");
+  Serial.println("[telem] bat    - battery, USB and battery-test status");
 #ifdef FUD_BENCH
   Serial.println("[telem] fake <tracker|camera|drone|subghz|hackdev|attack|jam> [key] - inject a test detection");
   Serial.println("[telem] anim [spin|sweep] - trigger the Home idle wheel/radar now (blank = random)");
@@ -184,6 +185,10 @@ static void poll() {
     if (strlen(pre) < 6 || strchr(pre, '/')) { Serial.println("[telem] sdrm <name prefix, 6+ chars, no slash>"); }
     else { sdlog::rmPrefix = pre; sdlog::lsReq = true; Serial.println("[telem] sdrm: deletes after the next BLE phase"); } }
   else if (c == "sdls") { sdlog::lsReq = true; Serial.println("[telem] sdls: prints after the next BLE phase"); }
+  else if (c == "bat") Serial.printf("[bat] %d%% %dmV vbus %dmV usb %d charging %d ext5v %d | test %s rows %lu queued %d dropped %lu elapsed %lus\n",
+      (int)M5.Power.getBatteryLevel(), (int)M5.Power.getBatteryVoltage(), (int)M5.Power.getVBUSVoltage(),
+      M5.Power.getVBUSVoltage() > bt::USB_MV, (int)M5.Power.isCharging(), (int)M5.Power.getExtOutput(),
+      bt::on ? "on" : "off", (unsigned long)bt::rows, bt::queued(), (unsigned long)bt::dropped, (unsigned long)bt::elapsedS());
   else if (c == "ver" || c == "version") Serial.printf("[ver] FUD Firmware %s\n", FUD_VERSION);
   else if (c == "help" || c == "?") help();
 #ifdef FUD_BENCH

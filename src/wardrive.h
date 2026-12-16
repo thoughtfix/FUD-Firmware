@@ -1,4 +1,5 @@
-// Wardriving: Toys > Wardrive on boards with an SD slot and a Grove GPS (Cardputer ADV). Every
+// Wardriving: Status > Wardrive on boards with an SD slot and a Grove GPS (Cardputer ADV, StickS3
+// with the S3-RF924). Every
 // Wi-Fi network and Bluetooth LE device heard, with the GPS position, saved to the SD card as a
 // WiGLE CSV (WigleWifi-1.6, the layout SquachWatch-CYD writes and wigle.net accepts as is; this
 // code is ours).

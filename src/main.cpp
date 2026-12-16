@@ -67,7 +67,11 @@ uint32_t lastDetection=0;
 // Wi-Fi scans running, you have moved and the place number bumps. A tracker only counts as
 // following once it was first seen before a move and is still here after. RAM only, no storage.
 volatile uint16_t placeNow=0; volatile bool placeKnown=false;
-bool muted=false;   // MUTE: ignore everything (silent + calm), keep logging
+bool muted=false;   // MUTE: ignore everything (silent + calm), keep logging. True when Sound is BTN or MUTE.
+// Sound: ON = everything; BTN = button beeps only (alerts muted, the old Mute); MUTE = nothing, buttons too.
+// Front hold on Home (M on the Cardputer) and Settings > Sound both step through it. Saved as NVS "sound".
+static const char* SOUND_NAMES[]={"ON","BTN","MUTE"}; int soundMode=0;
+static void beep(uint16_t f,uint32_t ms){ if(soundMode<2) M5.Speaker.tone(f,ms); }   // UI beeps (navigation, toggles)
 // SILENT (development rule 2026-11-19): ON by default. ON = every scan is passive, nothing is
 // transmitted (BLE ads only, Wi-Fi beacons only). OFF lets detection modes use active scans.
 // Saved in NVS. Settings > Silent; turning it OFF shows the warning screen first (setWarn=1).
@@ -243,9 +247,9 @@ static const uint32_t LOCK_DEBOUNCE=800, LOCK_MSG_MS=1500;
 static bool lockDebounced(){ return millis()-lockAt>=LOCK_DEBOUNCE; }   // presses this soon after locking are ignored
 static void setLock(bool on){
   screenLock=on;
-  if(on){ tvbgFiring=false; finderLocked=false; if(mode!=MODE_WARDRIVE) goHome(); M5.Speaker.tone(700,60);   // from any screen; Wardrive keeps running
+  if(on){ tvbgFiring=false; finderLocked=false; if(mode!=MODE_WARDRIVE) goHome(); beep(700,60);   // from any screen; Wardrive keeps running
     lockAt=millis(); lockMsgUntil=lockAt+LOCK_MSG_MS; wake(LOCK_MSG_MS+1000); drawLockMsg(); }
-  else { lockMsgUntil=0; M5.Speaker.tone(1500,60); wake(SCREEN_TIMEOUT); uiDirty=true; }
+  else { lockMsgUntil=0; beep(1500,60); wake(SCREEN_TIMEOUT); uiDirty=true; }
 }
 
 // ================= Zuse's voice: 8-bit Derezzed earcons =================
@@ -351,7 +355,7 @@ static void housekeep(){
 // whoop, then restore UI volume shortly after (restore handled in loop()).
 uint32_t restoreVolAt=0;
 static void alarmSound(){ playRiff(RIFF_ATTACK, NELEM(RIFF_ATTACK), 168); } // Zuse: attack phrase (riff 6)
-static void ackAll(bool sound){ bool any=false; for(auto&d:dets) if(d.used&&d.alarm){ d.acked=true; d.alarm=false; any=true; } if(any){ if(sound) M5.Speaker.tone(1200,60); uiDirty=true; } }
+static void ackAll(bool sound){ bool any=false; for(auto&d:dets) if(d.used&&d.alarm){ d.acked=true; d.alarm=false; any=true; } if(any){ if(sound) beep(1200,60); uiDirty=true; } }
 
 // ================= scan task =================
 static void enq(const uint8_t key[6],Cat c,const char* label,const char* name,int8_t rssi,bool ssid=false,bool active=false,char conf='M'){
@@ -551,6 +555,7 @@ static int CC_CS=2, NRF_CSN=8, NRF_CE=1;
 SPIClass rfspi(FSPI);
 #include "sdlog.h"   // SD detection log (shares this bus; written from the scan task)
 #include "wardrive.h"   // opt-in WiGLE CSV of scanned networks (SD + GPS boards)
+#include "battest.h"    // Settings > Bat Test: battery drain log to SD (SD boards)
 static inline void csHi(int p){ digitalWrite(p,HIGH); }
 static inline void csLo(int p){ digitalWrite(p,LOW); }
 
@@ -645,8 +650,9 @@ static void nrfSweepWF(){
 // where it is honest. RSSI above the noise floor mapped to 0..8 intensity.
 static const uint32_t WF_SUB_LO=415000000UL, WF_SUB_HI=450000000UL;
 // Waterfall sources: 0 = 2.4 GHz (nRF24), 1 = 433 window, 2 = 915 window (902-928 MHz ISM, the US
-// band; the Hydra RF 924 is tuned for it). 915 is offered on the Cardputer only for now: the
-// StickS3 RF Pack is a 433 board. The CC1101 tunes 779-928 MHz, so it is only a different window.
+// band; the Hydra RF 924 and the StickS3's S3-RF924 are tuned for it). Offered wherever there is a
+// CC1101: the firmware cannot tell a 433 pack from a 915 one, and the CC1101 tunes 779-928 MHz, so
+// on a 433 pack it is only a weaker picture of a different window.
 static const uint32_t WF_915_LO=902000000UL, WF_915_HI=928000000UL;
 static bool wfHas915();
 static uint32_t wfLo(){ return wfSource==2?WF_915_LO:WF_SUB_LO; }
@@ -711,7 +717,7 @@ static void scanTask(void*){
         bleScanning=true; NimBLEScanResults r=s->getResults(2500,false); bleScanning=false;
         for(int i=0;i<r.getCount();i++){ const NimBLEAdvertisedDevice* d=r.getDevice(i); classifyBle(d); wdBle(d); }
         s->clearResults();
-        sdlog::service(); wd::service(); }
+        sdlog::service(); wd::service(); bt::service(); }
       { RadioLock L(portMAX_DELAY);
         if(wd::on){ activeRadio='W'; WiFi.mode(WIFI_STA); WiFi.disconnect(); esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
           scanWifiOnce();
@@ -740,7 +746,7 @@ static void scanTask(void*){
       bleScanning=true; NimBLEScanResults r=s->getResults(6000,false); bleScanning=false;
       for(int i=0;i<r.getCount();i++) classifyBle(r.getDevice(i));
       s->clearResults(); }
-    { RadioLock L(portMAX_DELAY); if(!toyMode()){ sdlog::service(); wd::service(); } }   // SD writes: Wi-Fi off (heap high), bus ours
+    { RadioLock L(portMAX_DELAY); if(!toyMode()){ sdlog::service(); wd::service(); bt::service(); } }   // SD writes: Wi-Fi off (heap high), bus ours
     // PHASE 2/3: WiFi on for the scan + deauth monitor, then off again.
     { RadioLock L(portMAX_DELAY);
       if(!toyMode()){ activeRadio='W'; WiFi.mode(WIFI_STA); WiFi.disconnect(); esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
@@ -812,6 +818,7 @@ static void drawIdle(){
   } else {
     g.setTextSize(2); g.drawString("SCAN",6,140);
     { char rc[2]={(char)activeRadio,0}; g.drawString(rc,84,140); }
+    if(bt::on) g.drawString("BT",102,140);   // battery test logging
     if(!silentMode){ g.setTextColor(LK_RED,bg); g.drawString("TX",104,140); g.setTextColor(fg,bg); }   // Silent is OFF
     battGlyph(g,6,167,bat,chg);
     g.setTextSize(1); g.setTextColor((bat>=0&&bat<15&&!chg)?LK_RED:fg,bg);
@@ -839,22 +846,29 @@ static void drawDetail(Det& d){
   snprintf(b,sizeof(b),"rssi:%d hits:%u seen:%lus",d.rssi,d.hits,(unsigned long)((millis()-d.firstSeen)/1000)); M5.Display.drawString(b,8,y);
 }
 // ---- menus / categories ----
-static const char* STATUS_ITEMS[]={"Log","Toys","Settings","Clear cache"};
-static const int STATUS_N=4;
-static const char* TOYS_ITEMS[]={"Waterfall","SSID Scan","Traffic","TV-B-Gone","Finder","GPS","Wardrive"};
-static int TOYS_N=5;   // 6 (adds GPS) with a Grove GPS port, 7 (adds Wardrive) with GPS and an SD slot; set in setup()
-// Settings rows, looked up by name. "SD Log" only on boards with a card slot (built in setup).
-static const char* SET_ALL[]={"Brightness","Shake","Volume","Alert Filt","Silent","SD Log","End of Line"};
-static const int SET_MAX=8; static const char* SET_ITEMS[SET_MAX]; static int SET_N=0;
-static void setRowsBuild(){ SET_N=0; for(const char* r:SET_ALL){ if(!strcmp(r,"SD Log")&&!sdlog::avail) continue; SET_ITEMS[SET_N++]=r; } }
+// Status menu, built in setup(): Wardrive and GPS are core features, so they sit here (not in Toys) on boards that
+// have them. Wardrive needs a GPS port and a card found at boot; GPS needs a Grove port.
+static const char* STATUS_ALL[]={"Log","Wardrive","GPS","Toys","Settings"};
+static const int STATUS_MAX=5; static const char* STATUS_ITEMS[STATUS_MAX]; static int STATUS_N=0;
+static void statusRowsBuild(){ STATUS_N=0; for(const char* r:STATUS_ALL){
+  if(!strcmp(r,"Wardrive")&&!wd::avail) continue; if(!strcmp(r,"GPS")&&B->groveA<0) continue; STATUS_ITEMS[STATUS_N++]=r; } }
+static const char* TOYS_ITEMS[]={"Waterfall","SSID Scan","Traffic","TV-B-Gone","Finder"};
+static const int TOYS_N=5;
+// Settings rows, looked up by name. "SD Log" and "Bat Test" only when a card answered at boot (built in setup).
+static const char* SET_ALL[]={"Brightness","Shake","Sound","Volume","Alert Filt","Silent","SD Log","Bat Test","Clear Cache","End of Line"};
+static const int SET_MAX=10; static const char* SET_ITEMS[SET_MAX]; static int SET_N=0;
+static void setRowsBuild(){ SET_N=0; for(const char* r:SET_ALL){ if((!strcmp(r,"SD Log")||!strcmp(r,"Bat Test"))&&!sdlog::avail) continue; SET_ITEMS[SET_N++]=r; } }
 static bool setIs(int i,const char* n){ return i>=0&&i<SET_N&&!strcmp(SET_ITEMS[i],n); }
-static void setLabel(int i,char* b,size_t n){
+static void setLabel(int i,char* b,size_t n,bool narrow=false){
   if(setIs(i,"Brightness")) snprintf(b,n,"Bright:%s",BRIGHT_NAMES[brightIdx]);
   else if(setIs(i,"Shake")) snprintf(b,n,"Shake:%s",SHAKE_NAMES[shakeIdx]);
+  else if(setIs(i,"Sound")) snprintf(b,n,"Sound:%s",SOUND_NAMES[soundMode]);
   else if(setIs(i,"Volume")) snprintf(b,n,"Vol:%s",VOL_NAMES[volIdx]);
   else if(setIs(i,"Alert Filt")) snprintf(b,n,"Alert:%s",AF_NAMES[alertMinConf]);
   else if(setIs(i,"Silent")) snprintf(b,n,"Silent:%s",silentMode?"ON":"OFF");
-  else if(setIs(i,"SD Log")) snprintf(b,n,"SD Log:%s",!sdlog::on?"OFF":sdlog::present()?"ON":"NO CARD");
+  else if(setIs(i,"SD Log")) snprintf(b,n,narrow?"SD:%s":"SD Log:%s",!sdlog::on?"OFF":sdlog::present()?"ON":"NO CARD");
+  else if(setIs(i,"Clear Cache")&&narrow) snprintf(b,n,"Clr Cache");
+  else if(setIs(i,"Bat Test")) snprintf(b,n,narrow?"Bat:%s":"Bat Test:%s",bt::on?"ON":"OFF");
   else snprintf(b,n,"%s",SET_ITEMS[i]);
 }
 static bool setRed(int i){ return setIs(i,"Silent")&&!silentMode; }
@@ -894,7 +908,7 @@ static void drawZoom(){
 static void drawSettings(){
   if(landOnly()){ drawSettingsL(); return; }
   M5.Display.setRotation(ROT_PORTRAIT); M5.Display.fillScreen(BG);
-  if(setWarn==1){   // the warning before Silent goes OFF (the Stick has no Wardrive)
+  if(setWarn==1){   // the warning before Silent goes OFF (Wardrive's warning is its own landscape screen)
     static const char* W[]={"Wi-Fi scans will","send probe","requests.","","Nearby receivers","can log this","device being","here, and where."};
     M5.Display.setTextDatum(top_left); M5.Display.setTextColor(LK_RED,BG); M5.Display.setTextSize(2);
     M5.Display.drawString("SILENT",6,6); M5.Display.drawString("OFF?",6,26);
@@ -905,12 +919,15 @@ static void drawSettings(){
   M5.Display.setTextColor(AMBER,BG); M5.Display.setTextDatum(top_left);
   M5.Display.setTextSize(2); M5.Display.drawString("SETTINGS",6,6);
   M5.Display.setTextSize(1); M5.Display.drawString("hold=change BACK=out",6,30);
-  for(int i=0;i<SET_N;i++){ int yy=54+i*28; bool sel=(i==setSel);
-    if(sel){ M5.Display.fillRect(4,yy-2,127,24,AMBER); M5.Display.setTextColor(BG,AMBER);} else M5.Display.setTextColor(AMBER,BG);
-    M5.Display.setTextSize(2); char b[24]; setLabel(i,b,sizeof(b));
+  // Up to 10 rows: 8 show at a time and the window follows the cursor, with a scroll bar when there are more.
+  const int VIS=8, step=22; int top=setSel-VIS+1; if(top<0) top=0; if(top>SET_N-VIS) top=SET_N>VIS?SET_N-VIS:0;
+  for(int i=top;i<SET_N&&i<top+VIS;i++){ int yy=50+(i-top)*step; bool sel=(i==setSel);
+    if(sel){ M5.Display.fillRect(4,yy-2,127,step-4,AMBER); M5.Display.setTextColor(BG,AMBER);} else M5.Display.setTextColor(AMBER,BG);
+    M5.Display.setTextSize(2); char b[24]; setLabel(i,b,sizeof(b),true);
     if(setRed(i)&&!sel) M5.Display.setTextColor(LK_RED,BG);
     M5.Display.drawString(b,10,yy); }
-  M5.Display.setTextSize(1); M5.Display.setTextColor(AMBER,BG); M5.Display.drawString("all settings saved",6,220);
+  if(SET_N>VIS){ int th=VIS*step-4, thumb=th*VIS/SET_N, pos=48+(th-thumb)*top/(SET_N-VIS);
+    M5.Display.drawRect(132,48,3,th,AMBER); M5.Display.fillRect(132,pos,3,thumb,AMBER); }
 }
 static void drawListL(); static void drawItemL(); static void drawAttackL(); static void drawSsidL();
 static void drawTvbgL(); static void drawFinderListL(); static void drawFinderLockL();
@@ -1024,7 +1041,7 @@ static void wfInit(){ lastFramePcL=false; memset(wfOcc,0,sizeof(float)*WFCOLS); 
   }
   M5.Display.setRotation(ROT_LANDSCAPE); M5.Display.fillScreen(BG);
   M5.Display.setTextColor(AMBER,BG); M5.Display.setTextDatum(top_left); M5.Display.setTextSize(1);
-  M5.Display.drawString(wfSource==0?"2.4GHz   MAIN=band BACK=out":"433MHz   MAIN=band BACK=out",4,2);
+  M5.Display.drawString(wfSource==0?"2.4GHz   MAIN=band BACK=out":wfSource==2?"915MHz   MAIN=band BACK=out":"433MHz   MAIN=band BACK=out",4,2);
   wfEnsure();
   if(wfSource==0){ M5.Display.setTextColor(0x7BEF,BG); M5.Display.drawString("1",22,12); M5.Display.drawString("6",72,12); M5.Display.drawString("11",120,12); } // WiFi ch ticks
 }
@@ -1054,8 +1071,9 @@ static void drawToys(){
   g.setTextSize(2); g.drawString("TOYS",6,6);
   g.setTextSize(1); g.drawString("FRONT=move hold=open",6,28);
   g.setTextSize(2);
-  for(int i=0;i<TOYS_N;i++){ int yy=48+i*32; bool sel=(i==toysSel);
-    if(sel){ g.fillRect(4,yy-2,127,26,AMBER); g.setTextColor(BG,AMBER);} else g.setTextColor(AMBER,BG);
+  int step=32;
+  for(int i=0;i<TOYS_N;i++){ int yy=48+i*step; bool sel=(i==toysSel);
+    if(sel){ g.fillRect(4,yy-2,127,step-6,AMBER); g.setTextColor(BG,AMBER);} else g.setTextColor(AMBER,BG);
     g.drawString(TOYS_ITEMS[i],10,yy); }
   g.pushSprite(0,0);
 }
@@ -1091,7 +1109,7 @@ template<class G> static void headerL(G& g,const char* title,uint16_t tc=AMBER){
   g.fillRect(0,0,240,HDR_L,BG);
   g.setTextSize(1); g.setFont(&fonts::FreeSansBold9pt7b); g.setTextColor(tc,BG); g.setTextDatum(middle_left);
   battGlyph(g,216,3,M5.Power.getBatteryLevel(),M5.Power.isCharging());
-  char r[28]; snprintf(r,sizeof(r),"%s%s%s%s%c",screenLock?"LOCK  ":"",silentMode?"":"TX  ",wd::on?"WD  ":"",muted?"MUTE  ":"",(char)activeRadio);   // TX = Silent OFF, WD = wardriving
+  char r[28]; snprintf(r,sizeof(r),"%s%s%s%s%s%c",screenLock?"LOCK  ":"",silentMode?"":"TX  ",wd::on?"WD  ":"",bt::on?"BT  ":"",muted?"MUTE  ":"",(char)activeRadio);   // TX = Silent OFF, WD = wardriving, BT = battery test
   // Title: if it would run into the markers, drop its tail after a double space ("STATUS  v0.61b").
   g.setFont(&fonts::Font2); int room=210-g.textWidth(r)-8; g.setFont(&fonts::FreeSansBold9pt7b);
   char t[32]; snprintf(t,sizeof(t),"%s",title);
@@ -1198,7 +1216,7 @@ static void drawSettingsL(){
   menuL("SETTINGS",rp,nullptr,SET_N,setSel,col);
 }
 static void drawToysL(){ menuL("TOYS",TOYS_ITEMS,nullptr,TOYS_N,toysSel); }
-// GPS status (fixed-landscape boards with a Grove GPS). Big rows: fix and satellites, latitude,
+// GPS status (boards with a Grove GPS; landscape on the Stick too, like the waterfall). Big rows: fix and satellites, latitude,
 // longitude, altitude and HDOP, then time, port and data counters.
 static void drawGps(){
   M5.Display.setRotation(ROT_LANDSCAPE); pcLEnsure();
@@ -1425,10 +1443,11 @@ static void drawSilentWarnL(){
   static const char* W[]={"Wi-Fi scans will send probe requests.","Nearby receivers can log this device","being here, and where.","Bluetooth stays listen-only."};
   static const char* D[]={"Saves every Wi-Fi network and","Bluetooth device heard, with its","GPS position, to the SD card.","It shows where you went. Never sent."};
   for(int i=0;i<4;i++) g.drawString((w?D:W)[i],4,HDR_L+6+i*18);
-  hintL(w?"Enter = start    Esc = cancel":"Enter = turn off    Esc = keep silent");
+  if(B->cardputer) hintL(w?"Enter = start    Esc = cancel":"Enter = turn off    Esc = keep silent");
+  else hintL(w?"hold FRONT = start   SIDE = cancel":"hold FRONT = turn off   SIDE = keep");
   g.pushSprite(0,0);
 }
-// Wardrive (Toys > Wardrive): the privacy warning, then the live count. Refreshed every second.
+// Wardrive (Status > Wardrive): the privacy warning, then the live count. Refreshed every second.
 static void drawWardriveL(){
   if(wdAsk){ drawSilentWarnL(); return; }
   if(!pcLBegin("WARDRIVE")) return;
@@ -1445,14 +1464,14 @@ static void drawWardriveL(){
   else snprintf(b,sizeof b,"+%lu in the last minute    %lu:%02lu h",(unsigned long)wd::lastMinute(),(unsigned long)(el/3600),(unsigned long)(el/60%60));
   g.drawString(b,4,HDR_L+48);
   int ai=alarmActive()?activeAttackIdx():-1;
-  if(ai>=0){ g.setTextColor(LK_RED,BG); snprintf(b,sizeof b,"ALERT %s   A = ack",dets[ai].name[0]?dets[ai].name:dets[ai].label); }
+  if(ai>=0){ g.setTextColor(LK_RED,BG); snprintf(b,sizeof b,"ALERT %s   %s",dets[ai].name[0]?dets[ai].name:dets[ai].label,B->cardputer?"A = ack":"2-tap = ack"); }
   else snprintf(b,sizeof b,"CAM %u  ALPR %u  DRN %u  HAK %u  TRK %u",wdNeat[0],wdNeat[1],wdNeat[2],wdNeat[3],wdNeat[4]);
   g.drawString(b,4,HDR_L+66);
   g.setTextColor(DIM_L,BG);
   if(wd::lastName[0]){ snprintf(b,sizeof b,"last: %s",wd::lastName); fitString(g,b,4,HDR_L+84,232); }
   else if(wd::path[0]) g.drawString(wd::path+5,4,HDR_L+84);
   g.setFont(&fonts::Font0);
-  hintL("Esc = stop    L = lock    H = keys");
+  hintL(B->cardputer?"Esc = stop    L = lock    H = keys":"SIDE = stop    hold both = lock");
   g.pushSprite(0,0);
 }
 // Name in 12pt, then up to three Font2 lines: what it is, its id, signal and age.
@@ -1606,35 +1625,37 @@ static void goHome(){ mode=MODE_IDLE; textZoom=false; setWarn=0; logFilter=-1; u
 static void openAttack(){ attackShow=activeAttackIdx(); ackAll(true); mode=MODE_ATTACK; textZoom=false; uiDirty=true; }
 // SNOOZE ALL: baseline the current environment (everything known stops alerting; NEW still alerts).
 static void snoozeAll(){ for(auto&d:dets) if(d.used){ d.acked=true; d.alarm=false; d.escalated=true; } dispFace=nullptr; playRiff(RIFF_BASE,NELEM(RIFF_BASE),110); toast("BASELINED"); uiDirty=true; } // Zuse: "Your move, Flynn" (riff 5)
-static void toggleMute(){ muted=!muted; prefs.putBool("mute",muted); M5.Speaker.tone(muted?500:1400,60);
-  dispFace=muted?"neutralface":"grinningface"; dispUntil=millis()+DISP_MS; toast(muted?"MUTED":"SOUND ON"); uiDirty=true; }
-static void flushCaches(){ for(auto&d:dets) d=Det(); cntCam=cntHak=cntAtk=cntTrk=cntDrn=cntSub=0; dispFace=nullptr; lastDetection=millis(); mode=MODE_IDLE; M5.Speaker.tone(1000,90); toast("CACHE CLEARED"); uiDirty=true; } // keeps mute + ignore
+static void setSound(int m){ soundMode=m; muted=m>0; }
+// ON -> BTN -> MUTE -> ON. The beep plays at the new setting, so MUTE is silent.
+static void cycleSound(){ setSound((soundMode+1)%3); prefs.putInt("sound",soundMode); beep(muted?500:1400,60);
+  dispFace=muted?"neutralface":"grinningface"; dispUntil=millis()+DISP_MS; toast(soundMode==0?"SOUND ON":soundMode==1?"BUTTONS ONLY":"ALL MUTED"); uiDirty=true; }
+static void flushCaches(){ for(auto&d:dets) d=Det(); cntCam=cntHak=cntAtk=cntTrk=cntDrn=cntSub=0; dispFace=nullptr; lastDetection=millis(); mode=MODE_IDLE; beep(1000,90); toast("CACHE CLEARED"); uiDirty=true; } // keeps mute + ignore
 static void cycleBright(){ brightIdx=(brightIdx+1)%4; prefs.putInt("bright",brightIdx); userBright=BRIGHT_LEVELS[brightIdx]; M5.Display.setBrightness(userBright); }
 // scroll down through the ladder (louder -> quieter), wrap MUTE back to MAX.
 static void cycleVol(){ volIdx=(volIdx+1)%VOL_N; prefs.putInt("vol",volIdx);
-  M5.Speaker.setVolume(applyVol(80)); if(VOL_PCT[volIdx]) M5.Speaker.tone(1400,90); } // beep preview at the new level
+  M5.Speaker.setVolume(applyVol(80)); if(VOL_PCT[volIdx]) beep(1400,90); } // beep preview at the new level
 static void setSilent(bool on){ silentMode=on; setWarn=0; prefs.putBool("silent",on); toast(on?"SILENT ON":"SILENT OFF"); }
-static void cycleShake(){ shakeIdx=(shakeIdx+1)%SHAKE_N; prefs.putInt("shake",shakeIdx); M5.Speaker.tone(1200,50); }
-static void cycleAlertFilt(){ alertMinConf=(alertMinConf+1)%AF_N; prefs.putInt("alf",alertMinConf); M5.Speaker.tone(1200,50); }
-static bool wfHas915(){ return ccPresent && B->cardputer; }
+static void cycleShake(){ shakeIdx=(shakeIdx+1)%SHAKE_N; prefs.putInt("shake",shakeIdx); beep(1200,50); }
+static void cycleAlertFilt(){ alertMinConf=(alertMinConf+1)%AF_N; prefs.putInt("alf",alertMinConf); beep(1200,50); }
+static bool wfHas915(){ return ccPresent; }
 static void openWaterfall(){ if(nrfPresent||ccPresent){ wfSource=nrfPresent?0:1; mode=MODE_WATERFALL; wfInit(); uiDirty=true; } }
 static void detectDoubleTap(){  // double-tap anywhere = ack + clear the current alert, go home
   if(screenLock) return;         // locked: in a pocket, a bump is not an ack
   if(M5.BtnA.isPressed()||M5.BtnB.isPressed()){ lastTap=prevTap=0; return; }
   float ax=0,ay=0,az=0; M5.Imu.getAccel(&ax,&ay,&az); float mag=sqrtf(ax*ax+ay*ay+az*az); uint32_t now=millis();
   if(fabsf(mag-1.0f)>1.8f && now-lastTap>150){ prevTap=lastTap; lastTap=now;
-    if(lastTap-prevTap<600 && prevTap!=0){ prevTap=0; lastTap=0; if(alarmActive()){ ackAll(true); goHome(); } } }
+    if(lastTap-prevTap<600 && prevTap!=0){ prevTap=0; lastTap=0; if(alarmActive()){ ackAll(true); if(mode!=MODE_WARDRIVE) goHome(); } } }   // a bump must not end Wardrive
 }
 // Gesture actions, shared by the StickS3 buttons and the Cardputer keyboard. Bodies unchanged
 // from the button handler they came from.
 // SIDE hold = HOME (exceptions: home->STATUS, status->baseline)
 static void actSideHold(){
-    if(mode==MODE_IDLE){ mode=MODE_STATUS; statusSel=0; M5.Speaker.tone(1400,40); uiDirty=true; } // home side-hold = settings/status
+    if(mode==MODE_IDLE){ mode=MODE_STATUS; statusSel=0; beep(1400,40); uiDirty=true; } // home side-hold = settings/status
     else if(mode==MODE_STATUS){ snoozeAll(); }
-    else { goHome(); M5.Speaker.tone(900,50); }
+    else { goHome(); beep(900,50); }
 }
 // SIDE short = BACK
-static void actSideShort(){ M5.Speaker.tone(900,45);
+static void actSideShort(){ beep(900,45);
       switch(mode){
         case MODE_IDLE:     mode=MODE_ZOOM; zoomCat=0; break;   // home side-tap = zoom
         case MODE_LIST:     if(logFilter>=0) mode=MODE_ZOOM; else goHome(); break;
@@ -1643,29 +1664,28 @@ static void actSideShort(){ M5.Speaker.tone(900,45);
         case MODE_TOYS:     mode=MODE_STATUS; break;
         case MODE_WATERFALL: case MODE_SSID: case MODE_TRAFFIC: case MODE_TVBG: tvbgFiring=false; mode=MODE_TOYS; break;
         case MODE_FINDER: if(finderLocked) finderLocked=false; else mode=MODE_TOYS; break;  // back: unlock to list, then out
-        case MODE_GPS:      mode=MODE_TOYS; break;
-        case MODE_WARDRIVE: wdAsk=false; mode=MODE_TOYS; break;   // stop (or cancel the warning); the file is flushed
+        case MODE_GPS:      mode=MODE_STATUS; break;
+        case MODE_WARDRIVE: wdAsk=false; mode=MODE_STATUS; break;   // stop (or cancel the warning); the file is flushed
         default:            goHome(); break;   // STATUS, ZOOM, ATTACK -> home
       }
   uiDirty=true;
 }
 // FRONT hold = SELECT (exception: home->mute; detail->zoom)
-static void actFrontHold(){ int idxs[MAXDET],n; M5.Speaker.tone(1600,45);
+static void actFrontHold(){ int idxs[MAXDET],n; beep(1600,45);
     switch(mode){
-      case MODE_IDLE: toggleMute(); break;
+      case MODE_IDLE: cycleSound(); break;
       case MODE_STATUS: { const char* it=STATUS_ITEMS[statusSel];
         if(!strcmp(it,"Log")){ logFilter=-1; mode=MODE_LIST; listSel=listTop=0; }
+        else if(!strcmp(it,"Wardrive")){ mode=MODE_WARDRIVE; wdAsk=true; for(auto& k:wdNeat) k=0; }
+        else if(!strcmp(it,"GPS")){ mode=MODE_GPS; }
         else if(!strcmp(it,"Toys")){ mode=MODE_TOYS; toysSel=0; }
-        else if(!strcmp(it,"Settings")){ mode=MODE_SETTINGS; setSel=0; setWarn=0; }
-        else if(!strcmp(it,"Clear cache")){ flushCaches(); } break; }
+        else if(!strcmp(it,"Settings")){ mode=MODE_SETTINGS; setSel=0; setWarn=0; } break; }
       case MODE_WARDRIVE: if(wdAsk){ wdAsk=false; toast("WARDRIVING"); } break;   // Enter on the warning starts it
       case MODE_TOYS: { const char* t=TOYS_ITEMS[toysSel];
         if(!strcmp(t,"Waterfall")) openWaterfall();
         else if(!strcmp(t,"SSID Scan")){ mode=MODE_SSID; ssidSel=ssidTop=0; ssidN=0; ssidLast=0; }
         else if(!strcmp(t,"Traffic")){ mode=MODE_TRAFFIC; trafPeak=trafNow=0; }
         else if(!strcmp(t,"TV-B-Gone")){ mode=MODE_TVBG; tvbgFiring=false; tvbgIdx=0; }
-        else if(!strcmp(t,"GPS")){ mode=MODE_GPS; }
-        else if(!strcmp(t,"Wardrive")){ mode=MODE_WARDRIVE; wdAsk=true; for(auto& k:wdNeat) k=0; }
         else if(!strcmp(t,"Finder")){ mode=MODE_FINDER; finderLocked=false; finderSel=finderTop=0; finderHas=false; finderSmooth=finderBaseline=-100; } break; }
       case MODE_FINDER: if(!finderLocked){ int fi[MAXDET],fn=finderList(fi,MAXDET);
           if(fn) lockFinder(dets[fi[finderSel<fn?finderSel:0]]); } break;
@@ -1681,16 +1701,19 @@ static void actFrontHold(){ int idxs[MAXDET],n; M5.Speaker.tone(1600,45);
       case MODE_ATTACK: textZoom=!textZoom; break;        // detail zoom toggle
       case MODE_SETTINGS:
         if(setWarn==1) setSilent(false);                                // confirmed on the warning screen
+        else if(setIs(setSel,"Sound")) cycleSound();
+        else if(setIs(setSel,"Clear Cache")) flushCaches();                // clears the detections and goes Home
         else if(setIs(setSel,"Brightness")) cycleBright(); else if(setIs(setSel,"Shake")) cycleShake(); else if(setIs(setSel,"Volume")) cycleVol(); else if(setIs(setSel,"Alert Filt")) cycleAlertFilt();
         else if(setIs(setSel,"Silent")){ if(silentMode) setWarn=1; else setSilent(true); }   // OFF warns first, ON is instant
         else if(setIs(setSel,"SD Log")){ sdlog::setOn(!sdlog::on); toast(sdlog::on?"SD LOG ON":"SD LOG OFF"); }
+        else if(setIs(setSel,"Bat Test")){ bt::setOn(!bt::on); toast(bt::on?"BAT TEST ON":"BAT TEST OFF"); }
         else { if(g_songOn) stopSong(); else playSong(); } break;
       default: break;
     }
   uiDirty=true;
 }
 // FRONT short = NEXT (context: home alert->attack/else log; detail zoom exits on a tap)
-static void actFrontShort(){ int idxs[MAXDET],n; M5.Speaker.tone(1300,35);
+static void actFrontShort(){ int idxs[MAXDET],n; beep(1300,35);
       switch(mode){
         case MODE_IDLE: if(alarmActive()) openAttack(); else { logFilter=-1; mode=MODE_LIST; listSel=listTop=0; } break;
         case MODE_STATUS: statusSel=(statusSel+1)%STATUS_N; break;
@@ -1761,29 +1784,29 @@ static void moveSel(int d){ int idxs[MAXDET],n;
     case MODE_FINDER:   if(!finderLocked){ int fi[MAXDET],fn=finderList(fi,MAXDET); if(fn) finderSel=(finderSel+d+fn)%fn; } break;
     default: return;
   }
-  M5.Speaker.tone(1300,20); uiDirty=true;
+  beep(1300,20); uiDirty=true;
 }
 static void keyAct(uint8_t k){
-  if(mode==MODE_HELP){ mode=helpPrev; M5.Speaker.tone(900,40); uiDirty=true; return; }   // any key closes Help
+  if(mode==MODE_HELP){ mode=helpPrev; beep(900,40); uiDirty=true; return; }   // any key closes Help
   switch(k){
-    case KC_H: helpPrev=mode; mode=MODE_HELP; M5.Speaker.tone(1400,40); uiDirty=true; return;
-    case KC_Q: if(mode!=MODE_IDLE){ tvbgFiring=false; finderLocked=false; goHome(); M5.Speaker.tone(900,50); } return;
-    case KC_M: toggleMute(); return;
+    case KC_H: helpPrev=mode; mode=MODE_HELP; beep(1400,40); uiDirty=true; return;
+    case KC_Q: if(mode!=MODE_IDLE){ tvbgFiring=false; finderLocked=false; goHome(); beep(900,50); } return;
+    case KC_M: cycleSound(); return;
     case KC_A:
       if(mode==MODE_STATUS){ snoozeAll(); return; }                  // Status: baseline (Stick: side hold)
       if(alarmActive()){ ackAll(true); if(mode!=MODE_WARDRIVE) goHome(); toast("ACKED"); }   // Stick: double-tap; Wardrive keeps going
       return;
     case KC_ESC:
-      if(mode==MODE_IDLE){ mode=MODE_STATUS; statusSel=0; M5.Speaker.tone(1400,40); uiDirty=true; return; }
-      if(mode==MODE_LIST && logFilter>=0){ goHome(); M5.Speaker.tone(900,45); return; }   // tile list: back to Home
+      if(mode==MODE_IDLE){ mode=MODE_STATUS; statusSel=0; beep(1400,40); uiDirty=true; return; }
+      if(mode==MODE_LIST && logFilter>=0){ goHome(); beep(900,45); return; }   // tile list: back to Home
       actSideShort(); return;
   }
   if(mode==MODE_IDLE){
-    if(alarmActive()){ if(k==KC_ENTER){ M5.Speaker.tone(1300,35); openAttack(); } return; }
+    if(alarmActive()){ if(k==KC_ENTER){ beep(1300,35); openAttack(); } return; }
     int r=homeSel/2, c=homeSel%2;                                    // 2 x 3 tile grid
     if(k==KC_UP) r=(r+2)%3; else if(k==KC_DOWN) r=(r+1)%3; else if(k==KC_LEFT||k==KC_RIGHT) c^=1;
-    else if(k==KC_ENTER){ M5.Speaker.tone(1600,45); logFilter=ZCATS[homeSel]; mode=MODE_LIST; listSel=listTop=0; uiDirty=true; return; }
-    homeSel=r*2+c; M5.Speaker.tone(1300,20); uiDirty=true; return;
+    else if(k==KC_ENTER){ beep(1600,45); logFilter=ZCATS[homeSel]; mode=MODE_LIST; listSel=listTop=0; uiDirty=true; return; }
+    homeSel=r*2+c; beep(1300,20); uiDirty=true; return;
   }
   if(k==KC_UP||k==KC_LEFT){ moveSel(-1); return; }
   if(k==KC_DOWN||k==KC_RIGHT){
@@ -1830,13 +1853,15 @@ void setup(){
   M5.Speaker.setVolume(applyVol(80)); Serial.begin(115200);
   if(B->irTx>=0){ irTx=new IRsend(B->irTx); irTx->begin(); }   // TV-B-Gone IR blaster (pin set up, nothing sent)
   prefs.begin("locket",false); loadIgnore();   // NVS namespace kept as-is so saved ignore list / mute / volume survive the rename
-  muted = prefs.getBool("mute", false);   // remember mute across reboots
+  setSound(prefs.getInt("sound", prefs.getBool("mute", false) ? 1 : 0)); if(soundMode<0||soundMode>2) setSound(0);   // an old saved Mute = BTN
   silentMode = prefs.getBool("silent", true);   // default ON: passive scans only
   kbBegin();   // Cardputer keyboard (no-op elsewhere)
   clk::begin();
-  if(B->groveA>=0){ gps::begin(B->groveA,B->groveB); TOYS_N=6; }   // Grove GPS (listen only)
+  // StickS3: the Grove 5V comes from the PMIC's boost, off unless ext output is on. The GPS needs it.
+  if(B->groveA>=0 && !B->cardputer) M5.Power.setExtOutput(true);
+  if(B->groveA>=0) gps::begin(B->groveA,B->groveB);   // Grove GPS (listen only)
 #ifdef FUD_DEV_MUTE
-  muted = true;   // bench builds start muted during development (not saved). Remove the flag when done.
+  setSound(1);   // bench builds start muted during development (not saved). Remove the flag when done.
 #endif
   volIdx = prefs.getInt("vol", 2); if(volIdx<0||volIdx>=VOL_N) volIdx=2; M5.Speaker.setVolume(applyVol(80)); // remember volume
   brightIdx = prefs.getInt("bright", 0); if(brightIdx<0||brightIdx>=4) brightIdx=0;   // remember brightness
@@ -1856,7 +1881,7 @@ void setup(){
     rfspi.begin(RF_SCK,RF_MISO,RF_MOSI,-1);
     ccPresent=ccProbe(); nrfPresent=nrfProbe();
   }
-  sdlog::begin(); wd::begin(); setRowsBuild(); if(wd::avail) TOYS_N=7;   // before the scan task: the bus is still ours alone
+  sdlog::begin(); wd::begin(); bt::begin(); setRowsBuild(); statusRowsBuild();   // before the scan task: the bus is still ours alone
   Serial.printf("Board: %s  PSRAM %u KB  display %dx%d\n", B->name, (unsigned)(ESP.getPsramSize()/1024),
                 (int)M5.Display.width(), (int)M5.Display.height());
   Serial.printf("RF Pack: CC1101=%s nRF24=%s\n", ccPresent?"yes":"no", nrfPresent?"yes":"no");
@@ -1877,7 +1902,7 @@ void loop(){
   serviceRiff();   // advance Zuse's current 8-bit phrase (non-blocking)
   bool btnEdge = M5.BtnA.wasPressed()||M5.BtnB.wasPressed()||M5.BtnA.wasReleased()||M5.BtnB.wasReleased();
   // (song stops via Settings toggle or when it finishes; navigation no longer kills it)
-  buttons(); keysPoll(); detectDoubleTap(); gps::poll();
+  buttons(); keysPoll(); detectDoubleTap(); gps::poll(); bt::tick();
   if(btnEdge && !screenLock) wake(holdForMode());   // button activity keeps the screen on (long in menus/waterfall)
   Evt e; int drained=0; while(drained<32 && xQueueReceive(evtQ,&e,0)==pdTRUE){ ingest(e); drained++; }
   uint32_t now=millis();
@@ -1922,7 +1947,7 @@ void loop(){
     wake(INTERACT_TIMEOUT); lastWake=now;
     if(tvbgFiring && now-tvbgLast>=110){ tvbgLast=now;
       if(tvbgIdx<TVBG_N){ tvbgSend(TVBG_CODES[tvbgIdx]); tvbgIdx++; uiDirty=true; }
-      else { tvbgFiring=false; M5.Speaker.tone(1200,80); uiDirty=true; } }
+      else { tvbgFiring=false; beep(1200,80); uiDirty=true; } }
   }
   // Wardriving runs exactly while its screen is open past the warning (Esc, Q, lock-free exits stop it).
   if(wardriving()!=wd::on) wd::setOn(wardriving());
