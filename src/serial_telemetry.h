@@ -22,7 +22,7 @@ namespace telem {
 
 static const char* MODE_NAMES[] = {
   "idle","status","zoom","list","item","attack","waterfall","settings",
-  "toys","ssid","traffic","tvbg","finder","gps","help","wardrive"
+  "toys","ssid","traffic","tvbg","finder","gps","help","wardrive","nets","netinfo","chans","about"
 };
 
 static String g_line;
@@ -49,15 +49,31 @@ static void heapWatch() {
   HeapDrop& d = g_drops[g_dropN % 8]; d.up = millis() / 1000; d.min = m; d.ph = activeRadio; d.mode = (uint8_t)mode; g_dropN++;
 }
 #endif
+#ifdef FUD_BENCH
+// Survey: one line of what each radio last heard. "survey on" repeats it every 20 s and also
+// writes it to the SD log, so a test with no cable (a shielding bag) can be read back later.
+static bool g_survey = false; static uint32_t g_surveyAt = 0, g_surveyMs = 20000;
+static void surveyLine(bool sd) {
+  int nn, best; portENTER_CRITICAL(&netMux); nn = netPubN; best = nn ? netPub[0].rssi : 0; portEXIT_CRITICAL(&netMux);
+  uint32_t fr = 0; for (int c = 1; c <= 13; c++) if (actSeen[c]) fr += actFps[c];
+  char ts[24]; clk::stamp(ts, sizeof ts); char b[112];
+  snprintf(b, sizeof b, "%s,SURVEY,wifi %d best %d frames %lu/s,ble %d best %d,2.4 hot %d,433 floor %d pk %d,temp %.1fC",
+           ts, nn, best, (unsigned long)fr, svBleN, svBleBest, svNrfHot, svSubFloor, svSubPeak, temperatureRead());   // chip die temperature
+  Serial.printf("[survey] %s\n", b);
+  if (sd) sdlog::raw(b);
+}
+static void surveyTick() { if (g_survey && millis() - g_surveyAt >= g_surveyMs) { g_surveyAt = millis(); surveyLine(true); } }
+#endif
 static void dumpState() {
   Serial.println("[state] BEGIN");
   Serial.printf("[state] fw %s screen=%s radio=%c muted=%d sound=%s cc=%d nrf=%d\n",
                 FUD_VERSION, MODE_NAMES[mode], activeRadio, muted ? 1 : 0, SOUND_NAMES[soundMode],
                 ccPresent ? 1 : 0, nrfPresent ? 1 : 0);
-  Serial.printf("[state] display on=%d lock=%d shake=%s bright=%u\n", displayOn ? 1 : 0, screenLock ? 1 : 0, SHAKE_NAMES[shakeIdx], (unsigned)userBright);
+  Serial.printf("[state] display on=%d lock=%d shake=%s bright=%u sleep=%s\n", displayOn ? 1 : 0, screenLock ? 1 : 0, SHAKE_NAMES[shakeIdx], (unsigned)userBright, SCROFF_NAMES[scrOffIdx]);
   Serial.printf("[state] up=%lus heap=%u min=%u maxblk=%u reset=%d\n",
                 (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
                 (unsigned)ESP.getMaxAllocHeap(), (int)esp_reset_reason());
+  Serial.printf("[state] radios=%s cycles=%lu ignores=%d ssid_ignores=%d grace=%d\n", radiosAll ? "ALL" : "CYCLE", (unsigned long)scanCycles, ignoreN, ignSSIDN, inGrace() ? 1 : 0);
 #ifdef FUD_BENCH
   for (int i = g_dropN > 8 ? g_dropN - 8 : 0; i < g_dropN; i++) { const HeapDrop& d = g_drops[i % 8];
     Serial.printf("[state] heapdrop up=%lus min=%lu radio=%c screen=%s\n", (unsigned long)d.up, (unsigned long)d.min, d.ph, MODE_NAMES[d.mode]); }
@@ -122,6 +138,9 @@ static void help() {
 #ifdef FUD_BENCH
   Serial.println("[telem] fake <tracker|camera|drone|subghz|hackdev|attack|jam> [key] - inject a test detection");
   Serial.println("[telem] anim [spin|sweep] - trigger the Home idle wheel/radar now (blank = random)");
+  Serial.println("[telem] survey [on [secs]|off] - what each radio last heard; on = every 20 s (or secs), also to the SD log");
+  Serial.println("[telem] fakedeauth <count> [ch] - feed the deauth judgement as if heard (nothing sent)");
+  Serial.println("[telem] setrow <name> - open Settings with the cursor on that row (no change made)");
 #endif
 }
 
@@ -192,6 +211,19 @@ static void poll() {
   else if (c == "ver" || c == "version") Serial.printf("[ver] FUD Firmware %s\n", FUD_VERSION);
   else if (c == "help" || c == "?") help();
 #ifdef FUD_BENCH
+  else if (c == "survey") {   // survey = one line now; survey on|off = every 20 s, to serial and the SD log
+    String al = arg; al.toLowerCase();
+    if (al.startsWith("on")) { int sec = al.substring(2).toInt(); g_surveyMs = (sec >= 2 && sec <= 600 ? sec : 20) * 1000UL;   // survey on [seconds]
+      g_survey = true; g_surveyAt = 0; Serial.printf("[telem] survey on: every %lu s, also on the SD log\n", (unsigned long)(g_surveyMs / 1000)); }
+    else if (al == "off") { g_survey = false; Serial.println("[telem] survey off"); }
+    else surveyLine(false);
+  }
+  else if (c == "fakedeauth") {   // bench: N deauths "heard" on channel CH, through the real judgement (nothing is sent)
+    int sp2 = arg.indexOf(' '); int n = arg.toInt(); int ch = sp2 < 0 ? 6 : arg.substring(sp2 + 1).toInt();
+    static const uint8_t src[6] = {0xFA, 0x4E, 0xDE, 0xA0, 0x00, 0x01};
+    if (n <= 0) Serial.println("[telem] fakedeauth <count> [channel]");
+    else { deauthJudge((uint32_t)n, (uint8_t)ch, 7, false, src, -60); Serial.printf("[telem] fakedeauth %d ch%d\n", n, ch); }
+  }
   else if (c == "fake") { String al = arg; al.toLowerCase(); fakeInject(al); }
   else if (c == "go") {   // bench: jump to a screen without pressing keys blind
     String al = arg; al.toLowerCase();
@@ -202,6 +234,9 @@ static void poll() {
     else if (al == "toys") { mode = MODE_TOYS; }
     else if (al == "log") { logFilter = -1; listSel = listTop = 0; mode = MODE_LIST; }
     else if (al == "gps") { mode = MODE_GPS; }
+    else if (al == "nets") { netsPull(); netSel = 0; mode = MODE_NETS; }
+    else if (al == "chans") { mode = MODE_CHANS; }
+    else if (al == "about") { aboutSel = 0; mode = MODE_ABOUT; }
     else if (al == "wardrive") { if (wd::avail) { mode = MODE_WARDRIVE; wdAsk = true; } }   // the warning first, like the menu
     else if (al == "waterfall") { openWaterfall(); }
     else if (al == "traffic") { mode = MODE_TRAFFIC; trafPeak = trafNow = 0; }
@@ -209,8 +244,14 @@ static void poll() {
       const char* want = al == "ssid" ? "SSID Scan" : al == "tvbg" ? "TV-B-Gone" : "Finder";
       for (int i = 0; i < TOYS_N; i++) if (!strcmp(TOYS_ITEMS[i], want)) { toysSel = i; mode = MODE_TOYS; actFrontHold(); }
     }
-    else { Serial.println("[telem] go home|status|zoom|settings|toys|log|gps|waterfall|traffic|ssid|tvbg|finder|wardrive"); return; }
-    uiDirty = true; wake(INTERACT_TIMEOUT);
+    else { Serial.println("[telem] go home|status|zoom|settings|toys|log|nets|chans|about|gps|waterfall|traffic|ssid|tvbg|finder|wardrive"); return; }
+    uiDirty = true; wake(interactHold());
+  }
+  else if (c == "setrow") {   // bench: open Settings with the cursor on a row, by name (never by counting keys)
+    String al = arg; al.toLowerCase(); int hit = -1;
+    for (int i = 0; i < SET_N; i++) { String r = SET_ITEMS[i]; r.toLowerCase(); if (al.length() && r.startsWith(al)) { hit = i; break; } }
+    if (hit < 0) { Serial.print("[telem] setrow <name>:"); for (int i = 0; i < SET_N; i++) Serial.printf(" '%s'", SET_ITEMS[i]); Serial.println(); }
+    else { mode = MODE_SETTINGS; setWarn = 0; setSel = hit; uiDirty = true; wake(interactHold()); Serial.printf("[telem] setrow %s\n", SET_ITEMS[hit]); }
   }
   else if (c == "key") {  // bench: the same path as a real Cardputer key press
     String al = arg; al.toLowerCase();

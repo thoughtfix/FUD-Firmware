@@ -98,7 +98,8 @@ is the friendly face watching out for you. He loves to share FUD with you.
 - **Drones:** Remote ID broadcasts (presence).
 - **Hacker devices:** Flipper Zero, WiFi Pineapple, and the `pwned` beacon.
 - **Active attacks:** WiFi deauthentication floods, evil-twin access points, and
-  a 2.4 GHz broadband jammer.
+  a 2.4 GHz broadband jammer. Smaller deauth bursts (a few a minute, the way a
+  Pwnagotchi works) are logged quietly at low confidence.
 - **Sub-GHz:** activity on the 433 MHz band (key fobs, remotes, replays), with
   the RF Pack.
 
@@ -117,7 +118,9 @@ A full cycle today is roughly:
 
 1. Bluetooth LE for about 6 seconds
 2. WiFi network scan
-3. WiFi attack monitor (deauth and disassoc) for about 5 seconds
+3. WiFi attack monitor (deauth and disassoc) for about 7 seconds. It visits every
+   channel from 1 to 11, then goes back to the channels the nearby networks
+   use, busiest first, since that is where attacks on them happen.
 
 With the RF Pack present, two more phases join the rotation:
 
@@ -134,6 +137,14 @@ plenty fast for something you carry while traveling. Windows are long enough
 to recognize a pattern (a burst of deauth frames, a tracker that keeps
 showing up), which matters more than never missing a single frame.
 
+Settings > Radios switches this. **CYCLE** (the default) is the rotation above.
+**ALL** runs everything at once: Bluetooth and WiFi share the antenna through
+the ESP32's radio coexistence (Bluetooth scans nonstop while the WiFi listener
+hops channels, with a network scan every 30 seconds), and the RF board's
+sub-GHz and 2.4 GHz radios run alongside on their own. Nothing slips past
+between phases, at the cost of more battery. It is still listen-only, and
+Silent works the same way in both.
+
 ## Controls (StickS3)
 <p align="center">
   <img src="docs/buttons.jpg" alt="FUD buttons" width="30%">
@@ -146,9 +157,10 @@ everywhere: **Front tap = next, Front hold = select, Side tap = back, Side hold
   inspect it). Front hold steps Sound (ON, BTN, MUTE; see Settings). Side tap goes to the Status screen. Side hold
   opens the zoomed, large-text category view.
 - **Status screen:** battery, mute, whether the RF Pack is present, and a menu
-  (Log, Wardrive, GPS, Toys, Settings; Wardrive and GPS only with that
-  hardware). Front tap moves, Front hold opens. Side
-  hold here runs Snooze All. (See below for an explanation of that.)
+  (Log, Networks, Wardrive, GPS, Toys, Settings, About; Wardrive and GPS only
+  with that hardware). About shows the version, board, battery, which radios
+  were found, heap, and uptime. Front tap moves, Front hold opens. Side hold
+  here runs Snooze All. (See below for an explanation of that.)
 - **Lists and menus:** Front tap scrolls, Front hold opens/confirms, Side tap
   backs out.
 - **Detail screens with nothing to select:** Front hold zooms the text large
@@ -168,10 +180,11 @@ everywhere: **Front tap = next, Front hold = select, Side tap = back, Side hold
 
 The little letter next to SCAN on the home screen is the radio Zuse has on the
 antenna this moment: B for Bluetooth, W for WiFi, S for sub-GHz, N for the
-2.4 GHz sweep.
+2.4 GHz sweep, and * when Radios is ALL.
 
 Zuse remembers every setting across reboots: brightness, wake sensitivity,
-Sound, volume, the alert filter, Silent, and (with an SD card) SD Log and Bat Test.
+screen off time, theme, Sound, volume, the alert filter, Silent, Radios, and
+(with an SD card) SD Log and Bat Test.
 
 ## Controls (Cardputer ADV)
 <p align="center">
@@ -239,6 +252,10 @@ Threats are tiered.
   with a timer for how long one has been near you. A tracker that stays with you
   for a long time is the one worth worrying about.
 
+Right after power on, alarms are listed without sounding off or taking over the
+screen, until the first scan round is done and 15 seconds more. A reboot forgets
+every acknowledgment, and what Zuse hears first is usually your own gear.
+
 Every detection carries a confidence grade, shown on its detail screen as
 `conf H`, `conf M`, or `conf L`: High is a vendor-registered signature, Medium
 is a good but shareable one, Low is a generic or easily spoofed match. The
@@ -261,6 +278,14 @@ Reached from Status > Settings. Each row changes on Front hold (Enter on the
 Cardputer ADV).
 
 - **Brightness:** HIGH, MED, LOW, DIM.
+- **Screen off** (shown as Sleep): 15 s (default), 30 s, 1, 5, 10 or 30 minutes,
+  or NEVER. How long Home stays lit untouched. Menus and toys stay lit at least
+  three minutes. Scanning carries on with the screen off.
+- **Theme:** Classic (the yellow FUD look, default), Amber, Inverse (dark on
+  amber, like an old FSTN screen), Matrix (green on black), iPod (black on
+  white), Neon (cyan on deep blue). In Amber, Inverse and Matrix, Zuse is drawn
+  in the theme's color. Alerts stay red, and the waterfall, battery and signal
+  meters keep their colors in every theme.
 - **Shake:** Lo, Med, Hi. How much movement wakes the screen (or keeps it on).
   Hi wakes on a gentle pick-up. Lo needs a deliberate shake, so walking around
   with it stays dark. Med is the default.
@@ -277,12 +302,24 @@ Cardputer ADV).
 - **Silent:** ON by default. WiFi scans stay passive: FUD listens and sends no
   probe requests. Turning it OFF shows a warning first, because active probes let
   nearby receivers log the device, and a red TX stays on screen while it is off.
+- **Radios:** CYCLE (default) or ALL. One radio at a time, or all of them at
+  once. See "How Zuse scans" above.
 - **SD Log** (when a card was found at boot): ON by default. See below.
 - **Bat Test** (when a card was found at boot): OFF by default. A battery drain log, see
   below. BT shows on the home screen while it is on.
+- **Clear ign:** forgets every device and network you have Ignored (the number is
+  how many are saved). Devices in `src/user_ignore.h` stay ignored.
 - **Clear Cache:** forgets every detection and resets the counters, then goes
   Home. Your Ignore list and settings are kept.
 - **End of Line:** A tribute. Hold again to stop.
+
+## Networks
+
+Status > Networks lists the WiFi networks from Zuse's regular scan, strongest
+first, with signal and channel. It costs no extra radio time and never pauses
+detection. Open, WEP, and the first WPA networks are weak and show in red, with
+a count in the title. Open one for its address, channel, security, and a plain
+note on what that security means.
 
 ## Toys
 
@@ -312,10 +349,18 @@ to the Toys menu.
   straight here from the log: open any trackable entry and choose Find. Note
   that AirTags rotate their Bluetooth address every few minutes, so a locked
   AirTag can drop to "signal lost" and you simply pick it again.
+- **Channels:** how busy each WiFi channel (1 to 11, plus 12 and 13 when a
+  network uses them) is, in frames per second, from the same listener that
+  watches for deauth attacks. Listen-only. With Radios ALL it updates every
+  hop, with CYCLE once a round.
 
 ## GPS, SD card log and wardriving (Cardputer ADV, StickS3 + S3-RF924)
 <p align="center">
   <img src="images/cardputer-hydra-side.jpg" alt="Cardputer ADV on the Hydra RF in a clear case, with the SD slot on the side and the GPS unit behind" width="60%">
+</p>
+<p align="center">
+  <img src="images/stick-wardrive.jpg" alt="StickS3 on a Pingequa S3-RF924 with 915 MHz and 2.4 GHz antennas, wardriving: GPS fix with 5 satellites, 55 WiFi networks and 114 Bluetooth devices saved" width="48%">
+  <img src="images/stick-gps.jpg" alt="The back of the same StickS3 wardriving rig: an M5Stack GPS unit on the Grove port, held in a 3D-printed case with a key ring" width="34%">
 </p>
 
 Both stay on the card. Nothing is uploaded or sent anywhere. Use a FAT32 card
@@ -334,19 +379,29 @@ before powering on.
 - **SD Log** writes one line per new detection to `/fud/YYYYMMDD.csv` (time,
   category, label, name, MAC, signal, confidence). Times are UTC once GPS has
   set the clock. Before that the file is `/fud/bootNNNN.csv` and times count
-  seconds since power-on.
+  seconds since power-on. Every listening window that hears a deauth frame also
+  gets a "deauth heard" line with the count, channel, reason code, and sender,
+  even when it is too few to alert. That is the place to look for something that
+  happens every few hours.
 - **Wardrive** (Status > Wardrive, needs a GPS and a card) is a mode, not a background setting. It warns
   first, because the file shows where you went, and runs only while its screen
   is open. Every WiFi network and Bluetooth LE device heard is saved once, with
   its GPS position, to `/fud/wigle_YYYYMMDD_HHMMSS.csv` (WiGLE CSV 1.6, one file
   per session). Nothing is saved without a GPS fix.
   - Bluetooth and WiFi scans run back to back, about one round every five
-    seconds. Sub-GHz and the 2.4 GHz sweep pause.
+    seconds. Sub-GHz and the 2.4 GHz sweep pause, in either Radios mode.
+    Every fourth round also listens for deauth attacks on every channel, a
+    short pass (under two seconds) so the network scan keeps up while you move.
+  - Battery: a StickS3 with the S3-RF924 and a Grove GPS lasts about 90 minutes
+    of wardriving from full to empty (screen mostly off, GPS on). That is a loop
+    around the block or a short drive, not an afternoon. Lock the screen to get
+    the most out of it, and use Bat Test to measure your own setup.
   - Detection keeps running. Cameras, ALPR (Flock, Raven), drones, hacker
     devices, and trackers are counted on screen and still alert. A (Cardputer)
     or a double tap (StickS3) acknowledges an alert without leaving the mode.
   - The screen shows the GPS state ("No GPS fix. Not saving." in red), the count
-    saved, how many were new in the last minute, and the last name heard.
+    saved, how many were new in the last minute, and the last name heard. The
+    detection counts scroll sideways when they do not fit.
   - L (Cardputer) or both buttons for a second (StickS3) locks the screen and
     wardriving continues. Esc or Side stops it. The StickS3 shows this
     screen, the GPS screen and the warning in landscape, like the waterfall.
@@ -390,11 +445,15 @@ Put your own devices in `src/user_ignore.h` so Zuse never alerts on them.
 ## Battery and display
 
 The home screen shows the battery level, with a plus sign while charging. The
-screen runs at normal brightness for fifteen seconds, then goes dark to save
-power. Pick it up, rotate it, or press a button to wake it (Settings > Shake
+screen runs at normal brightness for fifteen seconds (Settings > Screen off),
+then goes dark to save power. Pick it up, rotate it, or press a button to wake it (Settings > Shake
 sets how much movement it takes). When a threat appears while the screen is
 dark, Zuse lights it for about five seconds to catch your eye, then lets it go
 dark again, so he gets your attention without drawing everyone else's.
+
+On the StickS3, the RF board and a Grove GPS draw from the same small cell:
+about 90 minutes of wardriving with an S3-RF924 and a GPS.
+Radios ALL also costs more than CYCLE.
 
 The screen is the biggest drain on the battery. To keep it dark for long
 stretches, lock it: L on the Cardputer ADV, or both buttons for one second on

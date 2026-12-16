@@ -37,6 +37,11 @@ static const char* volatile rmPrefix = nullptr;  // bench: with lsReq, delete /f
 
 static bool present() { return cardOk; }
 static int queued() { return (qHead - qTail + QN) % QN; }
+// service() would touch the card now. Radios ALL turns Wi-Fi off only when this is true.
+static bool pending() {
+  if (!avail || !on || (!queued() && !tailReq && !lsReq)) return false;
+  return cardOk || millis() - lastTry >= 30000;
+}
 
 // Card off the bus: CS high, then a couple of clocks so it lets go of MISO for the radios.
 static void release() {
@@ -92,6 +97,17 @@ static void note(const Det& d) {
   portENTER_CRITICAL(&mux);
   int nx = (qHead + 1) % QN;
   if (nx == qTail) dropped++;                    // full: drop rather than block
+  else { memcpy(ring[qHead], line, QW); qHead = nx; }
+  portEXIT_CRITICAL(&mux);
+}
+
+// Any task: queue one free-form line (the bench survey). Never touches the card.
+static void raw(const char* text) {
+  if (!avail || !on) return;
+  char line[QW]; snprintf(line, sizeof(line), "%s", text);
+  portENTER_CRITICAL(&mux);
+  int nx = (qHead + 1) % QN;
+  if (nx == qTail) dropped++;
   else { memcpy(ring[qHead], line, QW); qHead = nx; }
   portEXIT_CRITICAL(&mux);
 }
