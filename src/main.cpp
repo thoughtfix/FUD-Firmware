@@ -26,12 +26,36 @@ static const Board* B=&BOARD_STICKS3;
 // nullptr on a board without a known IR pin: TV-B-Gone then sends nothing.
 IRsend* irTx=nullptr;
 
-#define FUD_VERSION "v0.61b"
+#define FUD_VERSION "v0.69b"
 #include "facevec.h"   // vector Zuse, backported from FUD-Deck (thoughtfix, GPL-3.0)
 
-static const uint16_t AMBER  = 0xFFE0;
-static const uint16_t LK_RED = 0xF800;
-static const uint16_t BG     = 0x0000;
+// Colors come from the theme (Settings > Theme). AMBER is the foreground whatever its hue, BG the
+// background, DIM_L secondary text, LK_RED alerts. Defaults are Classic, the look FUD always had.
+static uint16_t AMBER  = 0xFFE0;
+static uint16_t LK_RED = 0xF800;
+static uint16_t BG     = 0x0000;
+static uint16_t DIM_L  = 0x8400;   // dim, for secondary text (landscape screens)
+// Themes (from FUD-Boy). Alerts stay red in every theme, a darker red on the light amber one.
+// In the single-color themes Zuse is drawn in the theme's colors (mono, by brightness).
+// The waterfall, battery and signal meters keep their own colors: those colors mean something.
+struct Theme { const char* name; uint16_t bg, fg, dim, red; bool mono; uint16_t zHi, zLo; };
+static const Theme THEMES[]={
+  // name       bg      fg      dim     red     mono   zHi     zLo
+  {"Classic",  0x0000, 0xFFE0, 0x8400, 0xF800, false, 0,      0},
+  {"Amber",    0x0000, 0xFD20, 0x7A00, 0xF800, true,  0xFD20, 0x0000},
+  {"Inverse",  0xFDE3, 0x18A0, 0x82A1, 0x9800, true,  0xFDE3, 0x18A0},
+  {"Matrix",   0x0000, 0x07E8, 0x0404, 0xF800, true,  0x07E8, 0x0000},
+  {"iPod",     0xFFFF, 0x0000, 0x7BEF, 0xD800, false, 0,      0},
+  {"Neon",     0x1045, 0x073F, 0x3BD6, 0xF800, false, 0,      0},
+};
+static const int THEME_N=sizeof(THEMES)/sizeof(THEMES[0]); int themeIdx=0;
+static uint16_t zMonoHi=0, zMonoLo=0;
+static uint16_t zMono(uint16_t c){ int r=(c>>11)<<3, g=((c>>5)&63)<<2, b=(c&31)<<3; return r*30+g*59+b*11>=16000?zMonoHi:zMonoLo; }   // luma 160 of 255
+static void applyTheme(int i){
+  themeIdx=((i%THEME_N)+THEME_N)%THEME_N; const Theme& t=THEMES[themeIdx];
+  BG=t.bg; AMBER=t.fg; DIM_L=t.dim; LK_RED=t.red; zMonoHi=t.zHi; zMonoLo=t.zLo;
+  facevec::detail::remap=t.mono?zMono:nullptr;
+}
 static uint8_t ROT_PORTRAIT  = 0;   // set from the board in setup()
 static uint8_t ROT_LANDSCAPE = 1;
 
@@ -67,7 +91,11 @@ uint32_t lastDetection=0;
 // Wi-Fi scans running, you have moved and the place number bumps. A tracker only counts as
 // following once it was first seen before a move and is still here after. RAM only, no storage.
 volatile uint16_t placeNow=0; volatile bool placeKnown=false;
-bool muted=false;   // MUTE: ignore everything (silent + calm), keep logging
+bool muted=false;   // MUTE: ignore everything (silent + calm), keep logging. True when Sound is BTN or MUTE.
+// Sound: ON = everything; BTN = button beeps only (alerts muted, the old Mute); MUTE = nothing, buttons too.
+// Front hold on Home (M on the Cardputer) and Settings > Sound both step through it. Saved as NVS "sound".
+static const char* SOUND_NAMES[]={"ON","BTN","MUTE"}; int soundMode=0;
+static void beep(uint16_t f,uint32_t ms){ if(soundMode<2) M5.Speaker.tone(f,ms); }   // UI beeps (navigation, toggles)
 // SILENT (development rule 2026-11-19): ON by default. ON = every scan is passive, nothing is
 // transmitted (BLE ads only, Wi-Fi beacons only). OFF lets detection modes use active scans.
 // Saved in NVS. Settings > Silent; turning it OFF shows the warning screen first (setWarn=1).
@@ -81,7 +109,8 @@ struct Evt { uint8_t key[6]; Cat cat; char label[16]; char name[32]; int8_t rssi
 QueueHandle_t evtQ;
 
 enum Mode { MODE_IDLE, MODE_STATUS, MODE_ZOOM, MODE_LIST, MODE_ITEM, MODE_ATTACK, MODE_WATERFALL, MODE_SETTINGS,
-            MODE_TOYS, MODE_SSID, MODE_TRAFFIC, MODE_TVBG, MODE_FINDER, MODE_GPS, MODE_HELP, MODE_WARDRIVE };
+            MODE_TOYS, MODE_SSID, MODE_TRAFFIC, MODE_TVBG, MODE_FINDER, MODE_GPS, MODE_HELP, MODE_WARDRIVE,
+            MODE_NETS, MODE_NETINFO, MODE_CHANS, MODE_ABOUT };
 static bool wdAsk=false;   // Wardrive: the privacy warning is up (Enter starts, Esc cancels)
 // Wardrive: notable detections this session, for the screen (CAM, ALPR, DRN, HAK, TRK)
 static volatile uint16_t wdNeat[5]={0};
@@ -99,6 +128,21 @@ static bool toyMode(){ return mode==MODE_WATERFALL||mode==MODE_SSID||mode==MODE_
 static SemaphoreHandle_t radioMtx=nullptr;
 static volatile bool bleScanning=false;   // the scan task is inside its BLE scan (holding the lock)
 struct RadioLock { bool ok; explicit RadioLock(TickType_t w){ ok=radioMtx&&xSemaphoreTake(radioMtx,w)==pdTRUE; } ~RadioLock(){ if(ok) xSemaphoreGive(radioMtx); } };
+// The SPI bus: CC1101, nRF24 and (Cardputer) the SD card. With Radios ALL the SPI radios run on
+// their own task, so every bus user takes this lock too. Order is always radioMtx, then spiMtx.
+static SemaphoreHandle_t spiMtx=nullptr;
+struct SpiLock { bool ok; explicit SpiLock(TickType_t w){ ok=spiMtx&&xSemaphoreTake(spiMtx,w)==pdTRUE; } ~SpiLock(){ if(ok) xSemaphoreGive(spiMtx); } };
+// Settings > Radios. CYCLE (default): one radio at a time. ALL: Bluetooth and Wi-Fi together
+// through the ESP32's radio coexistence, and the CC1101 and nRF24 on their own task. Saved.
+bool radiosAll=false;
+static volatile uint32_t scanCycles=0;   // completed scan rounds, either mode (About, state)
+// The last reading of each radio, for the bench survey (an RF baseline, or a shielding test).
+static volatile int svBleN=-1, svBleBest=-127, svSubPeak=0, svSubFloor=0, svNrfHot=-1;
+static volatile int allBleN=0, allBleBest=-127;   // Radios ALL: counted in the callback, published per window
+// Boot grace: alarms until the first scan round is done, and 15 s after, are listed without the
+// alarm. A reboot forgets every ack, so the user's own gear (their Flipper) alarmed on every boot.
+static uint32_t graceUntil=0;
+static bool inGrace(){ return !graceUntil || (int32_t)(millis()-graceUntil)<0; }   // graceUntil is set by loop()
 const char* dispFace=nullptr; uint32_t dispUntil=0;   // transient face for log-tier hits
 int  listSel=0,listTop=0,itemAct=0,curDet=-1,attackShow=-1;
 int  statusSel=0, zoomCat=CAT_TRACKER, setSel=0, logFilter=-1, toysSel=0, ssidSel=0, ssidTop=0; // -1 = all
@@ -125,9 +169,14 @@ static const uint8_t  BRIGHT_LEVELS[]={180,120,70,35};   // HIGH..DIM
 static const char*    BRIGHT_NAMES[]={"HIGH","MED","LOW","DIM"};
 int brightIdx=0;
 static const uint8_t  BRIGHT_NORMAL=BRIGHT_LEVELS[0];    // default = HIGH (first boot; then NVS "bright")
-static const uint32_t SCREEN_TIMEOUT=15000;    // idle scanning: sleep quickly
-static const uint32_t INTERACT_TIMEOUT=180000; // in a menu / watching a waterfall: 3 min
-static const uint32_t ALERT_PEEK=5000;         // a threat lights the screen this long
+// Settings > Screen off: how long Home stays lit untouched. Menus and toys stay lit at least
+// 3 min. "never" keeps it on (the scan never stops either way). NVS "scroff", default 15 s.
+static const uint32_t SCROFF_MS[]={15000,30000,60000,300000,600000,1800000,0xFFFFFFFFu};
+static const char*    SCROFF_NAMES[]={"15s","30s","1m","5m","10m","30m","NEVER"};
+static const int      SCROFF_N=7; int scrOffIdx=0;
+static uint32_t idleHold(){ return SCROFF_MS[scrOffIdx]; }
+static uint32_t interactHold(){ return max<uint32_t>(180000,idleHold()); }   // in a menu / watching a toy
+static const uint32_t ALERT_PEEK=5000;         // a threat lights a dark screen this long
 // Settings > Shake: how hard a handle must be to wake the screen (or keep it on). The measure is
 // the summed per-axis change in g between two loop samples (5 ms apart awake, 25 ms asleep).
 // Hi wakes on a gentle pick-up; Lo wants a deliberate shake, so walking with it stays dark.
@@ -139,7 +188,7 @@ int shakeIdx=1;                                 // NVS "shake", default Med
 // do nothing. Threat alerts still light it.
 // Any key or button unlocks (and does nothing else). Not saved: a reboot always starts unlocked.
 bool screenLock=false;
-bool displayOn=true; uint32_t lastWake=0, wakeHold=SCREEN_TIMEOUT;
+bool displayOn=true; uint32_t lastWake=0, wakeHold=15000;
 float prevAx=0,prevAy=0,prevAz=1;
 uint8_t userBright=BRIGHT_NORMAL;   // runtime brightness (saved as NVS "bright")
 
@@ -227,14 +276,22 @@ static bool isIgnoredSSID(const char* s){ if(!s||!s[0]) return false;
   for(int i=0;i<USER_IGNORE_SSIDS_N;i++) if(!strcmp(USER_IGNORE_SSIDS[i],s)) return true; // compiled-in
   return false; }
 static void addIgnoreSSID(const char* s){ if(!s||!s[0]||isIgnoredSSID(s)||ignSSIDN>=MAXIGNSS) return; strncpy(ignSSID[ignSSIDN],s,32); ignSSID[ignSSIDN][32]=0; ignSSIDN++; prefs.putBytes("ignss",ignSSID,ignSSIDN*33); }
+// Settings > Clear ign: forget the saved ignore lists (devices and SSIDs). Compiled-in ignores
+// (user_ignore.h) stay. Entries in the cache come back into view, already acked.
+static void clearIgnores(){
+  ignoreN=0; ignSSIDN=0; prefs.remove("ign"); prefs.remove("ignss");
+  for(auto&d:dets) if(d.used&&d.ignored) d.ignored = isIgnored(d.key) || (d.ssidBased&&isIgnoredSSID(d.name));
+}
 static void loadIgnore(){
   if(prefs.isKey("ign")){ size_t n=prefs.getBytesLength("ign"); if(n>sizeof(ignoreKeys)) n=sizeof(ignoreKeys); if(n){ prefs.getBytes("ign",ignoreKeys,n); ignoreN=n/6; } }
   if(prefs.isKey("ignss")){ size_t n=prefs.getBytesLength("ignss"); if(n>sizeof(ignSSID)) n=sizeof(ignSSID); if(n){ prefs.getBytes("ignss",ignSSID,n); ignSSIDN=n/33; } }
 }
 
 // ---- display power ----
-static void wake(uint32_t hold=SCREEN_TIMEOUT){ if(!displayOn){ M5.Display.setBrightness(userBright); displayOn=true; uiDirty=true; } lastWake=millis(); wakeHold=hold; }
-static uint32_t holdForMode(){ return mode==MODE_IDLE ? SCREEN_TIMEOUT : INTERACT_TIMEOUT; } // idle sleeps fast; interacting stays on
+static void wake(uint32_t hold=idleHold()){ if(!displayOn){ M5.Display.setBrightness(userBright); displayOn=true; uiDirty=true; } lastWake=millis(); wakeHold=hold; }
+static uint32_t holdForMode(){ return mode==MODE_IDLE ? idleHold() : interactHold(); }
+// A threat: light a dark screen briefly. A lit one keeps its own timer (never cut short).
+static void peek(){ wake(displayOn ? holdForMode() : ALERT_PEEK); } // idle sleeps fast; interacting stays on
 static void toast(const char* m){ toastMsg=m; toastUntil=millis()+1300; uiDirty=true; }
 static void goHome();
 static void drawLockMsg();
@@ -243,9 +300,9 @@ static const uint32_t LOCK_DEBOUNCE=800, LOCK_MSG_MS=1500;
 static bool lockDebounced(){ return millis()-lockAt>=LOCK_DEBOUNCE; }   // presses this soon after locking are ignored
 static void setLock(bool on){
   screenLock=on;
-  if(on){ tvbgFiring=false; finderLocked=false; if(mode!=MODE_WARDRIVE) goHome(); M5.Speaker.tone(700,60);   // from any screen; Wardrive keeps running
+  if(on){ tvbgFiring=false; finderLocked=false; if(mode!=MODE_WARDRIVE) goHome(); beep(700,60);   // from any screen; Wardrive keeps running
     lockAt=millis(); lockMsgUntil=lockAt+LOCK_MSG_MS; wake(LOCK_MSG_MS+1000); drawLockMsg(); }
-  else { lockMsgUntil=0; M5.Speaker.tone(1500,60); wake(SCREEN_TIMEOUT); uiDirty=true; }
+  else { lockMsgUntil=0; beep(1500,60); wake(); uiDirty=true; }
 }
 
 // ================= Zuse's voice: 8-bit Derezzed earcons =================
@@ -317,18 +374,18 @@ static void ingest(const Evt& e){
     else if(e.cat==CAT_HACKDEV) cntHak++; else if(e.cat==CAT_TRACKER) cntTrk++;
     else if(e.cat==CAT_DRONE) cntDrn++; else if(e.cat==CAT_SUBGHZ) cntSub++;
     bool pass = confRank(e.conf) >= alertMinConf;   // below the filter: log only
-    if(e.active && pass){
+    if(e.active && pass && !inGrace()){
       // SERIOUS: hacker device present, or a live attack (deauth). Persistent
       // alert that survives mute visually; only the SOUND is muted.
       d->alarm=true; d->acked=false;
-      if(!muted){ alarmSound(); lastAlarmBeep=now; wake(ALERT_PEEK); }
+      if(!muted){ alarmSound(); lastAlarmBeep=now; peek(); }
     } else if(!e.active && pass && e.cat!=CAT_TRACKER){
       // PASSIVE / log tier: evil twin, cameras. One beep + brief face, or, if
       // muted, just log silently.
       if(!muted){
         playRiff(RIFF_DETECT,NELEM(RIFF_DETECT),110);   // Zuse: "Bio-digital jazz" (riff 3)
         dispFace = (e.cat==CAT_CAMERA)?"swirly-face":(e.cat==CAT_DRONE)?"shockedface":(e.cat==CAT_SUBGHZ)?"tongueface":"redface";
-        dispUntil=now+DISP_MS; wake(ALERT_PEEK);
+        dispUntil=now+DISP_MS; peek();
       }
     }
     uiDirty=true;
@@ -336,7 +393,7 @@ static void ingest(const Evt& e){
   // Following: with you a while AND still here after you moved (or Wi-Fi place is unknown, so
   // we fall back to time alone). Sitting at home near the neighbours' AirTags is not following.
   if(d->cat==CAT_TRACKER && !d->escalated && (now-d->firstSeen)>TRK_FOLLOW_MS && (!placeKnown || d->place!=placeNow)){
-    d->escalated=true; if(!muted){ playRiff(RIFF_DETECT,NELEM(RIFF_DETECT),110); dispFace="neutralface"; dispUntil=now+DISP_MS; wake(ALERT_PEEK); } uiDirty=true;
+    d->escalated=true; if(!muted){ playRiff(RIFF_DETECT,NELEM(RIFF_DETECT),110); dispFace="neutralface"; dispUntil=now+DISP_MS; peek(); } uiDirty=true;
   }
 }
 static void housekeep(){
@@ -351,7 +408,7 @@ static void housekeep(){
 // whoop, then restore UI volume shortly after (restore handled in loop()).
 uint32_t restoreVolAt=0;
 static void alarmSound(){ playRiff(RIFF_ATTACK, NELEM(RIFF_ATTACK), 168); } // Zuse: attack phrase (riff 6)
-static void ackAll(bool sound){ bool any=false; for(auto&d:dets) if(d.used&&d.alarm){ d.acked=true; d.alarm=false; any=true; } if(any){ if(sound) M5.Speaker.tone(1200,60); uiDirty=true; } }
+static void ackAll(bool sound){ bool any=false; for(auto&d:dets) if(d.used&&d.alarm){ d.acked=true; d.alarm=false; any=true; } if(any){ if(sound) beep(1200,60); uiDirty=true; } }
 
 // ================= scan task =================
 static void enq(const uint8_t key[6],Cat c,const char* label,const char* name,int8_t rssi,bool ssid=false,bool active=false,char conf='M'){
@@ -453,6 +510,25 @@ static void placeUpdate(int n){
   placeLow=0; memcpy(placeRef,cur,cn*sizeof(uint32_t)); placeRefN=cn; placeNow++; placeKnown=true;
 }
 namespace wd { static void capture(const wifi_ap_record_t* r); }   // wardrive.h, included after rfspi
+// ---- Networks (Status > Networks, from FUD-Boy): the background Wi-Fi scan's results, strongest
+// first. Costs no radio time, it is the scan Zuse runs anyway. Written by the scan task (publish),
+// copied by the UI (netsPull). Open, WEP and the first WPA count as weak and show in red.
+struct NetRow { char ssid[33]; uint8_t bssid[6]; int8_t rssi; uint8_t ch; uint8_t enc; };
+static const int NET_MAX=40;
+static NetRow netPub[NET_MAX]; static int netPubN=0; static volatile uint32_t netSeq=0;
+static portMUX_TYPE netMux=portMUX_INITIALIZER_UNLOCKED;
+static bool weakEnc(uint8_t e){ return e==WIFI_AUTH_OPEN||e==WIFI_AUTH_WEP||e==WIFI_AUTH_WPA_PSK||e==WIFI_AUTH_WPA_ENTERPRISE; }
+static void netsPublish(int n){
+  if(n<0) return;                                          // scan failed: keep the last list
+  static NetRow tmp[NET_MAX]; int k=0;
+  for(int i=0;i<n;i++){ const wifi_ap_record_t* r=(const wifi_ap_record_t*)WiFi.getScanInfoByIndex(i); if(!r) continue;
+    NetRow x; memcpy(x.ssid,r->ssid,32); x.ssid[32]=0; memcpy(x.bssid,r->bssid,6); x.rssi=r->rssi; x.ch=r->primary; x.enc=(uint8_t)r->authmode;
+    if(k<NET_MAX){ tmp[k++]=x; continue; }
+    int w=0; for(int j=1;j<k;j++) if(tmp[j].rssi<tmp[w].rssi) w=j;   // full: replace the weakest signal
+    if(x.rssi>tmp[w].rssi) tmp[w]=x; }
+  for(int a=1;a<k;a++){ NetRow v=tmp[a]; int b=a-1; while(b>=0&&tmp[b].rssi<v.rssi){ tmp[b+1]=tmp[b]; b--; } tmp[b+1]=v; }
+  portENTER_CRITICAL(&netMux); memcpy(netPub,tmp,sizeof(NetRow)*k); netPubN=k; netSeq++; portEXIT_CRITICAL(&netMux);
+}
 static void scanWifiOnce(){
   int n=wifiScan();
   for(int i=0;i<n;i++){ wd::capture((const wifi_ap_record_t*)WiFi.getScanInfoByIndex(i));   // wardriving (ON only): every network, before any filter
@@ -471,16 +547,24 @@ static void scanWifiOnce(){
     if(!matched) for(int k=0;k<OUI_SIGS_N;k++){ if(!memcmp(key,OUI_SIGS[k].oui,3)){ enq(key,OUI_SIGS[k].cat,OUI_SIGS[k].label,ss.c_str(),WiFi.RSSI(i),false,false,OUI_SIGS[k].conf); break; } } // OUI (ignore by MAC)
   }
   placeUpdate(n);   // update the Wi-Fi place fingerprint from this same scan (following needs a move)
+  netsPublish(n);   // the Networks screen
   WiFi.scanDelete();
 }
 // ---- WiFi promiscuous deauth/disassoc detector (its own radio window) ----
 // Deauth-only trips the alarm (disassoc is usually benign roaming/churn); a
 // real flood is many, fast. We also capture the source, target-is-broadcast,
 // and the 802.11 reason code so a real attack can be told from WiFi noise.
-static const uint32_t DEAUTH_THRESH=10;         // DEAUTH frames in a window = attack
+static const uint32_t DEAUTH_THRESH=10;         // DEAUTH frames in one window = a flood, alarm
+// In the last minute: this many alarm too, and this many are logged quietly (conf L, so the
+// alert filter decides if it beeps). Phones leaving a network send one or two, so 1-2 never count.
+static const uint32_t DEAUTH_MINUTE_MS=60000, DEAUTH_MINUTE_ALARM=15, DEAUTH_MINUTE_LOG=3;
 static volatile uint32_t g_deauth=0,g_disassoc=0;
 static volatile uint8_t  g_deauthSrc[6]={0};
 static volatile uint8_t  g_bcast=0; static volatile uint16_t g_reason=0;
+static volatile uint8_t  g_deauthCh=0; static volatile int8_t g_deauthRssi=0;   // channel and signal of the last one
+// Pwnagotchi's pwngrid beacons come from this fixed address, whatever their payload looks like.
+static const uint8_t PWN_ADDR[6]={0xDE,0xAD,0xBE,0xEF,0xDE,0xAD};
+static volatile bool g_pwnAddr=false;
 // Beacons heard in the same listening window (receive only, the radio sends nothing):
 //  - Pwnagotchi: its beacons carry a JSON blob with a "pwnd_tot" handshake counter and its name.
 //  - Drone Remote ID over Wi-Fi: a vendor element with the ASD-STAN OUI FA:0B:BC, type 0x0D.
@@ -491,6 +575,7 @@ static uint8_t g_pwnSrc[6], g_ridSrc[6]; static char g_pwnName[24]; static volat
 static int findBytes(const uint8_t* h,int hl,const char* n,int nl){ for(int i=0;i+nl<=hl;i++) if(!memcmp(h+i,n,nl)) return i; return -1; }
 static void beaconScan(const uint8_t* f,int len,int8_t rssi){
   if(len<=36) return; if(len>1024) len=1024;
+  if(!g_pwnAddr && !memcmp(f+10,PWN_ADDR,6)){ if(!g_pwnSeen){ memcpy(g_pwnSrc,f+10,6); g_pwnRssi=rssi; } g_pwnAddr=true; }
   if(!g_ridSeen){ for(int i=36;i+2<=len;){ uint8_t id=f[i], l=f[i+1]; if(i+2+l>len) break;
       if(id==221 && l>=4 && f[i+2]==0xFA && f[i+3]==0x0B && f[i+4]==0xBC && f[i+5]==0x0D){ memcpy(g_ridSrc,f+10,6); g_ridRssi=rssi; g_ridSeen=true; break; }
       i+=2+l; } }
@@ -500,7 +585,21 @@ static void beaconScan(const uint8_t* f,int len,int8_t rssi){
       if(j<len&&f[j]=='"'){ j++; int o=0; while(j<len&&f[j]!='"'&&o<(int)sizeof(nm)-1){ char c=(char)f[j++]; if(c<0x20||c>0x7E){ o=0; break; } nm[o++]=c; } nm[o]=0; } }
     strncpy(g_pwnName,nm,sizeof(g_pwnName)-1); memcpy(g_pwnSrc,f+10,6); g_pwnRssi=rssi; g_pwnSeen=true; }
 }
+// Channel activity (Toys > Channels, from FUD-Boy): frames heard per second on each hop channel,
+// from this same listener. Management frames always, data frames too while that screen is open.
+// Listen-only either way. With Radios CYCLE it updates once a round, with ALL every hop.
+// Indexed by channel number, 1..13.
+static volatile uint32_t g_frames=0; static volatile uint8_t g_chan=0; static volatile bool chanWatch=false;
+static uint16_t actFps[14]={0}; static bool actSeen[14]={false}; static uint32_t actT=0;
+static void actClose(){   // the dwell on g_chan is over: fold its frame rate into the average
+  uint32_t now=millis(), dt=now-actT, fr=g_frames; g_frames=0; actT=now;
+  if(dt<100||dt>5000) return;
+  uint8_t c=g_chan; if(c<1||c>13) return;
+  uint32_t f=fr*1000/dt; actFps[c]=actSeen[c]?(uint16_t)((actFps[c]*2+f)/3):(uint16_t)f; actSeen[c]=true;
+}
+static void hopTo(uint8_t c){ actClose(); esp_wifi_set_channel(c,WIFI_SECOND_CHAN_NONE); g_chan=c; }
 static void promiscCb(void* buf, wifi_promiscuous_pkt_type_t type){
+  if(type==WIFI_PKT_MGMT || (chanWatch && type==WIFI_PKT_DATA)) g_frames++;
   if(type!=WIFI_PKT_MGMT) return;
   const uint8_t* f=((wifi_promiscuous_pkt_t*)buf)->payload;
   uint8_t fc=f[0]; uint8_t ftype=(fc&0x0C)>>2, sub=(fc&0xF0)>>4;
@@ -509,34 +608,70 @@ static void promiscCb(void* buf, wifi_promiscuous_pkt_type_t type){
     beaconScan(f,len,(int8_t)pk->rx_ctrl.rssi); return; }
   if(sub==10){ g_disassoc++; return; }
   if(sub==12){                                   // deauth
-    g_deauth++;
+    g_deauth++; g_deauthCh=g_chan; g_deauthRssi=(int8_t)((wifi_promiscuous_pkt_t*)buf)->rx_ctrl.rssi;
     for(int i=0;i<6;i++) g_deauthSrc[i]=f[10+i]; // addr2 = transmitter
     bool bc=true; for(int i=0;i<6;i++) if(f[4+i]!=0xFF) bc=false; // addr1 = dest
     if(bc) g_bcast=1;
     g_reason=(uint16_t)f[24] | ((uint16_t)f[25]<<8); // reason code after 24-byte hdr
   }
 }
-static void wifiMonitorDeauth(uint32_t dwellMs=900){
-  g_deauth=0; g_disassoc=0; g_bcast=0; g_reason=0; g_pwnSeen=false; g_ridSeen=false;
+// The listening window in two halves, so Radios ALL can hop channels during its BLE scan.
+static void deauthBegin(){
+  g_deauth=0; g_disassoc=0; g_bcast=0; g_reason=0; g_pwnSeen=false; g_pwnAddr=false; g_ridSeen=false;
+  g_deauthCh=0; for(int i=0;i<6;i++) g_deauthSrc[i]=0;
+  g_frames=0; g_chan=0; actT=millis();   // channel unknown until the first hop
   esp_wifi_set_promiscuous(true);
   esp_wifi_set_promiscuous_rx_cb(&promiscCb);
-  static const uint8_t chans[]={1,6,11,1,6,11};
-  for(uint8_t c:chans){ if(toyMode()) break; esp_wifi_set_channel(c,WIFI_SECOND_CHAN_NONE); vTaskDelay(pdMS_TO_TICKS(dwellMs)); }   // a toy wants the radio: stop early
+}
+static void deauthEnd();
+static void deauthJudge(uint32_t nd,uint8_t ch,uint16_t reason,bool bcast,const uint8_t* src,int8_t rssi);
+// Hop plan: every channel 1-11 once a round, then a second visit to each channel where access
+// points were heard (busiest first, up to 4, 12 and 13 included when an AP uses them). Deauth
+// attacks happen on the attacked network's channel, so that is where to listen longest.
+static uint8_t hopPlan[16]; static int hopPlanN=0;
+static void hopPlanBuild(){
+  int cnt[14]={0};
+  portENTER_CRITICAL(&netMux); for(int i=0;i<netPubN;i++){ uint8_t c=netPub[i].ch; if(c>=1&&c<=13) cnt[c]++; } portEXIT_CRITICAL(&netMux);
+  int n=0; for(uint8_t c=1;c<=11;c++) hopPlan[n++]=c;
+  for(int k=0;k<4;k++){ int best=0; for(int c=1;c<=13;c++) if(cnt[c]>(best?cnt[best]:0)) best=c;
+    if(!best) break; hopPlan[n++]=(uint8_t)best; cnt[best]=0; }
+  hopPlanN=n;
+}
+static void wifiMonitorDeauth(uint32_t dwellMs=450){
+  deauthBegin(); hopPlanBuild();
+  for(int i=0;i<hopPlanN;i++){ if(toyMode()) break; hopTo(hopPlan[i]); vTaskDelay(pdMS_TO_TICKS(dwellMs)); }   // a toy wants the radio: stop early
+  deauthEnd();
+}
+static void deauthEnd(){
+  actClose();
   esp_wifi_set_promiscuous(false);
-  if(g_pwnSeen){ uint8_t k[6]; memcpy(k,g_pwnSrc,6); enq(k,CAT_HACKDEV,"Pwnagotchi",g_pwnName[0]?g_pwnName:"pwnagotchi",g_pwnRssi,false,true,'H'); }
+  if(g_pwnSeen||g_pwnAddr){ uint8_t k[6]; memcpy(k,g_pwnSrc,6); enq(k,CAT_HACKDEV,"Pwnagotchi",g_pwnName[0]?g_pwnName:"pwnagotchi",g_pwnRssi,false,true,'H'); }
   if(g_ridSeen){ uint8_t k[6]; memcpy(k,g_ridSrc,6); enq(k,CAT_DRONE,"RemoteID","Wi-Fi beacon",g_ridRssi,false,false,'M'); }
   uint8_t src[6]; for(int i=0;i<6;i++) src[i]=g_deauthSrc[i];
   // Serial diagnostic every window, so an investigation can watch the counts.
-  Serial.printf("[deauth-scan] deauth=%u disassoc=%u bcast=%u reason=%u src=%02X:%02X:%02X:%02X:%02X:%02X\n",
-    (unsigned)g_deauth,(unsigned)g_disassoc,(unsigned)g_bcast,(unsigned)g_reason,src[0],src[1],src[2],src[3],src[4],src[5]);
-  if(g_deauth>=DEAUTH_THRESH){
-    // deauth sources are usually spoofed, so collapse the whole flood into ONE
-    // cache entry (fixed key) instead of a new alarm per spoofed MAC.
-    static const uint8_t dkey[6]={0xDE,0xAD,0xBE,0xEF,0xDE,0xAD};
-    char nm[32]; snprintf(nm,sizeof(nm),"%02X%02X%02X d%u r%u%s",
-      src[0],src[1],src[2],(unsigned)g_deauth,(unsigned)g_reason,g_bcast?" B":"");
-    enq(dkey,CAT_ATTACK,"deauth",nm,-50,false,true,'H'); // active attack
-  }
+  uint32_t nd=g_deauth;
+  Serial.printf("[deauth-scan] deauth=%u disassoc=%u bcast=%u reason=%u ch=%u src=%02X:%02X:%02X:%02X:%02X:%02X\n",
+    (unsigned)nd,(unsigned)g_disassoc,(unsigned)g_bcast,(unsigned)g_reason,(unsigned)g_deauthCh,src[0],src[1],src[2],src[3],src[4],src[5]);
+  deauthJudge(nd,g_deauthCh,g_reason,g_bcast,src,g_deauthRssi);
+}
+// One window's deauths against the last minute: log, quiet entry, or alarm. Bench "fake deauth" calls it too.
+static void deauthJudge(uint32_t nd,uint8_t ch,uint16_t reason,bool bcast,const uint8_t* src,int8_t rssi){
+  // The last minute, not just this window: a Pwnagotchi sends a few deauths at a time, not a flood.
+  static uint32_t hT[16]; static uint16_t hN[16]; static int hI=0;
+  uint32_t now=millis(), sum=nd;
+  for(int i=0;i<16;i++) if(hN[i] && now-hT[i]<DEAUTH_MINUTE_MS) sum+=hN[i];
+  if(nd){ hT[hI]=now; hN[hI]=(uint16_t)min<uint32_t>(nd,65535); hI=(hI+1)%16;
+    // SD record of every window that heard one, even below any threshold: a timeline to look back on.
+    Det r; r.used=true; r.cat=CAT_ATTACK; r.conf='L'; r.rssi=rssi; memcpy(r.key,src,6);
+    strcpy(r.label,"deauth heard"); snprintf(r.name,sizeof r.name,"d%u ch%u r%u%s",(unsigned)nd,(unsigned)ch,(unsigned)reason,bcast?" bcast":"");
+    sdlog::note(r); }
+  // Deauth sources are usually spoofed, so each tier collapses into ONE cache entry (fixed key)
+  // instead of an entry per spoofed MAC. Separate keys, so a quiet entry never hides a flood.
+  static const uint8_t floodKey[6]={0xDE,0xA0,0x7E,0x00,0x00,0x01}, fewKey[6]={0xDE,0xA0,0x7E,0x00,0x00,0x02};
+  char nm[32]; snprintf(nm,sizeof(nm),"%02X%02X%02X d%u/min ch%u r%u%s",
+    src[0],src[1],src[2],(unsigned)sum,(unsigned)ch,(unsigned)reason,bcast?" B":"");
+  if(nd>=DEAUTH_THRESH || sum>=DEAUTH_MINUTE_ALARM) enq(floodKey,CAT_ATTACK,"deauth",nm,rssi,false,true,nd>=DEAUTH_THRESH?'H':'M');   // active attack
+  else if(nd && sum>=DEAUTH_MINUTE_LOG) enq(fewKey,CAT_ATTACK,"deauths",nm,rssi,false,false,'L');   // a few: logged quietly
 }
 // =================== Pingequa RF Pack S3 (CC1101 + nRF24) ===================
 // StickS3 RF Pack: SCK 5, MISO 4, MOSI 6. CC1101 CS 2 / GDO0 3. nRF24 CSN 8 / CE 1.
@@ -551,6 +686,7 @@ static int CC_CS=2, NRF_CSN=8, NRF_CE=1;
 SPIClass rfspi(FSPI);
 #include "sdlog.h"   // SD detection log (shares this bus; written from the scan task)
 #include "wardrive.h"   // opt-in WiGLE CSV of scanned networks (SD + GPS boards)
+#include "battest.h"    // Settings > Bat Test: battery drain log to SD (SD boards)
 static inline void csHi(int p){ digitalWrite(p,HIGH); }
 static inline void csLo(int p){ digitalWrite(p,LOW); }
 
@@ -584,10 +720,12 @@ static void ccScanSubGhz(){
   rfspi.beginTransaction(SPISettings(1000000,MSBFIRST,SPI_MODE0));
   ccInit433();
   int peak=-200, floor=200; int strong=0;
-  for(int i=0;i<150;i++){ int r=ccRssiDbm(); if(r>peak)peak=r; if(r<floor)floor=r; if(r>SUBGHZ_PEAK)strong++; delay(15); } // ~2.3s
+  for(int i=0;i<150;i++){ if(toyMode()) break;   // a toy wants the bus: stop early
+    int r=ccRssiDbm(); if(r>peak)peak=r; if(r<floor)floor=r; if(r>SUBGHZ_PEAK)strong++; delay(15); } // ~2.3s
   ccStrobe(0x36);                                             // SIDLE
   rfspi.endTransaction();
   Serial.printf("[subghz] peak=%d floor=%d strong=%d (thr %d)\n",peak,floor,strong,SUBGHZ_PEAK); // tuning diag
+  if(peak>-200){ svSubPeak=peak; svSubFloor=floor; }
   if(strong>=3){                                              // a few strong samples = real close transmitter
     static const uint8_t skey[6]={0x43,0x33,0x00,0x00,0x00,0x00}; // "433"
     char nm[32]; snprintf(nm,sizeof(nm),"433MHz %ddBm",peak);
@@ -617,7 +755,7 @@ static void nrfScan24(){
   rfspi.endTransaction();
   // Ambient Wi-Fi/BLE lights 2..30 channels per sweep and one busy sweep can reach the mid 40s.
   // A jammer lights most channels on every sweep, so it takes two hot sweeps in a row.
-  static int hotRun=0; hotRun=(hot>=40)?hotRun+1:0;
+  static int hotRun=0; hotRun=(hot>=40)?hotRun+1:0; svNrfHot=hot;
   Serial.printf("[nrf24] hot=%d/126 run=%d (thr 40 x2)\n",hot,hotRun); // tuning diag, like [subghz]
   if(hotRun>=2){                                              // broadband, sustained = likely jammer
     static const uint8_t jkey[6]={0x32,0x34,0x00,0x00,0x00,0x00}; // "24"
@@ -645,8 +783,9 @@ static void nrfSweepWF(){
 // where it is honest. RSSI above the noise floor mapped to 0..8 intensity.
 static const uint32_t WF_SUB_LO=415000000UL, WF_SUB_HI=450000000UL;
 // Waterfall sources: 0 = 2.4 GHz (nRF24), 1 = 433 window, 2 = 915 window (902-928 MHz ISM, the US
-// band; the Hydra RF 924 is tuned for it). 915 is offered on the Cardputer only for now: the
-// StickS3 RF Pack is a 433 board. The CC1101 tunes 779-928 MHz, so it is only a different window.
+// band; the Hydra RF 924 and the StickS3's S3-RF924 are tuned for it). Offered wherever there is a
+// CC1101: the firmware cannot tell a 433 pack from a 915 one, and the CC1101 tunes 779-928 MHz, so
+// on a 433 pack it is only a weaker picture of a different window.
 static const uint32_t WF_915_LO=902000000UL, WF_915_HI=928000000UL;
 static bool wfHas915();
 static uint32_t wfLo(){ return wfSource==2?WF_915_LO:WF_SUB_LO; }
@@ -686,7 +825,50 @@ static int nrfBusy(){
   rfspi.endTransaction(); return hot;
 }
 
-// Sequential scan phases: each mode owns the radio for its window. Missing a
+// ---- Radios ALL (FUD-Boy's full power mode, from FUD-Deck's cycleConcurrent) ----
+// Bluetooth and Wi-Fi at once through the ESP32's radio coexistence. The BLE scan runs nonstop,
+// restarted every 6 s, and hands each advert straight to the classifier (no result list, less
+// heap). Meanwhile the Wi-Fi listener hops 1/6/11 for the deauth watch, and a network scan runs
+// every 30 s. The CC1101 and nRF24 run on spiTask alongside. Still listen-only: Silent decides
+// passive or active exactly as in CYCLE.
+class AllScanCb: public NimBLEScanCallbacks { void onResult(const NimBLEAdvertisedDevice* d) override {
+  allBleN++; if(d->getRSSI()>allBleBest) allBleBest=d->getRSSI(); classifyBle(d); } };
+static AllScanCb allScanCb;
+static bool allKeep(){ return radiosAll && !toyMode() && !wd::on && !(mode==MODE_FINDER&&finderLocked); }
+static void wifiUp(){ WiFi.mode(WIFI_STA); WiFi.disconnect(); esp_wifi_set_ps(WIFI_PS_MIN_MODEM); }   // modem sleep: coexistence needs it
+static void scanAllRun(NimBLEScan* s){
+  RadioLock L(portMAX_DELAY); if(!allKeep()) return;
+  activeRadio='*'; wifiUp();
+  s->setScanCallbacks(&allScanCb,false); s->setMaxResults(0);
+  uint32_t lastNet=0; int hop=0;
+  while(allKeep()){
+    if(!lastNet || millis()-lastNet>30000){
+      scanWifiOnce(); lastNet=millis();
+      // Mounting the card takes ~20 KB, more than Wi-Fi and BLE together leave. Wi-Fi off for the write.
+      if(sdlog::pending()){ WiFi.mode(WIFI_OFF); { SpiLock S(portMAX_DELAY); sdlog::service(); } wifiUp(); }
+    }
+    deauthBegin(); hopPlanBuild();
+    allBleN=0; allBleBest=-127; bleScanning=true; s->start(6000,false,true);
+    while(s->isScanning() && allKeep()){ hopTo(hopPlan[hop++%hopPlanN]); vTaskDelay(pdMS_TO_TICKS(400)); }
+    s->stop(); bleScanning=false; svBleN=allBleN; svBleBest=allBleBest;
+    deauthEnd();
+    scanCycles++;
+  }
+  s->stop(); s->setScanCallbacks(nullptr); s->setMaxResults(0xFF);   // back to result lists for CYCLE, Finder, Wardrive
+  WiFi.mode(WIFI_OFF); activeRadio='-';
+}
+// Radios ALL: the CC1101 and nRF24 on their own task, so they watch while BLE and Wi-Fi do too.
+// Pauses for the radio toys (they drive the same radios) and for Wardrive (nothing to map).
+static void spiTask(void*){
+  for(;;){
+    if(!radiosAll || toyMode() || wd::on){ vTaskDelay(pdMS_TO_TICKS(300)); continue; }
+    if(ccPresent){  SpiLock S(portMAX_DELAY); if(radiosAll&&!toyMode()) ccScanSubGhz(); }
+    if(nrfPresent){ SpiLock S(portMAX_DELAY); if(radiosAll&&!toyMode()) nrfScan24(); }
+    vTaskDelay(pdMS_TO_TICKS(600));
+  }
+}
+
+// Radios CYCLE: sequential scan phases, each owns the radio for its window. Missing a
 // signal during another phase is acceptable (this is not a just-in-time
 // alerter). Easier and lighter than radio coexistence.
 static void scanTask(void*){
@@ -711,14 +893,14 @@ static void scanTask(void*){
         bleScanning=true; NimBLEScanResults r=s->getResults(2500,false); bleScanning=false;
         for(int i=0;i<r.getCount();i++){ const NimBLEAdvertisedDevice* d=r.getDevice(i); classifyBle(d); wdBle(d); }
         s->clearResults();
-        sdlog::service(); wd::service(); }
+        { SpiLock S(portMAX_DELAY); sdlog::service(); wd::service(); bt::service(); } }
       { RadioLock L(portMAX_DELAY);
         if(wd::on){ activeRadio='W'; WiFi.mode(WIFI_STA); WiFi.disconnect(); esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
           scanWifiOnce();
-          if(++wdCycle%4==0) wifiMonitorDeauth(300);
+          if(++wdCycle%4==0) wifiMonitorDeauth(120);   // every channel, ~1.8 s: on the move, the network scan matters more
           WiFi.mode(WIFI_OFF); }
-        wd::service(); }                                   // Wi-Fi off again: write this round's networks
-      activeRadio='-'; vTaskDelay(pdMS_TO_TICKS(50)); continue;
+        { SpiLock S(portMAX_DELAY); wd::service(); } }     // Wi-Fi off again: write this round's networks
+      activeRadio='-'; scanCycles++; vTaskDelay(pdMS_TO_TICKS(50)); continue;
     }
     // Finder (locked): fast repeated short scans watching for the ONE chosen
     // MAC, publish its live RSSI for the UI. Stays on this thread so NimBLE is
@@ -733,14 +915,16 @@ static void scanTask(void*){
       if(found>-127){ finderRssi=found; finderSmooth=(finderSmooth*2+found)/3; finderSeen=millis(); finderHas=true; }
       s->clearResults(); uiDirty=true; continue;
     }
+    if(radiosAll){ scanAllRun(s); vTaskDelay(pdMS_TO_TICKS(50)); continue; }   // returns when a toy, Finder lock or Wardrive takes over
     // PHASE 1: BLE (~6 s). WiFi radio OFF so only one 2.4 radio is live.
     // Held for the whole scan: a toy that turned Wi-Fi on now would stack Wi-Fi's buffers on the
     // scan's (23 KB free on the Cardputer). A toy opening stops the scan early (see loop).
     { RadioLock L(portMAX_DELAY); if(toyMode()) continue; activeRadio='B'; WiFi.mode(WIFI_OFF);
       bleScanning=true; NimBLEScanResults r=s->getResults(6000,false); bleScanning=false;
-      for(int i=0;i<r.getCount();i++) classifyBle(r.getDevice(i));
+      { int best=-127; for(int i=0;i<r.getCount();i++){ classifyBle(r.getDevice(i)); if(r.getDevice(i)->getRSSI()>best) best=r.getDevice(i)->getRSSI(); }
+        svBleN=r.getCount(); svBleBest=best; }
       s->clearResults(); }
-    { RadioLock L(portMAX_DELAY); if(!toyMode()){ sdlog::service(); wd::service(); } }   // SD writes: Wi-Fi off (heap high), bus ours
+    { RadioLock L(portMAX_DELAY); if(!toyMode()){ SpiLock S(portMAX_DELAY); sdlog::service(); wd::service(); bt::service(); } }   // SD writes: Wi-Fi off (heap high), bus ours
     // PHASE 2/3: WiFi on for the scan + deauth monitor, then off again.
     { RadioLock L(portMAX_DELAY);
       if(!toyMode()){ activeRadio='W'; WiFi.mode(WIFI_STA); WiFi.disconnect(); esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
@@ -748,9 +932,9 @@ static void scanTask(void*){
         wifiMonitorDeauth();
         WiFi.mode(WIFI_OFF); } }
     // PHASE 4/5: RF Pack radios (SPI), WiFi already off.
-    if(ccPresent){  RadioLock L(portMAX_DELAY); if(!toyMode()){ activeRadio='S'; ccScanSubGhz(); } }
-    if(nrfPresent){ RadioLock L(portMAX_DELAY); if(!toyMode()){ activeRadio='N'; nrfScan24(); } }
-    activeRadio='-';
+    if(ccPresent){  RadioLock L(portMAX_DELAY); if(!toyMode()){ SpiLock S(portMAX_DELAY); activeRadio='S'; ccScanSubGhz(); } }
+    if(nrfPresent){ RadioLock L(portMAX_DELAY); if(!toyMode()){ SpiLock S(portMAX_DELAY); activeRadio='N'; nrfScan24(); } }
+    activeRadio='-'; scanCycles++;
     vTaskDelay(pdMS_TO_TICKS(600));   // rest between cycles (cooler + lighter)
   }
 }
@@ -793,7 +977,6 @@ template<class T> static void muteGlyph(T& g,int x,int y,bool m){ g.fillRect(x,y
 // Boards whose screen is fixed landscape (Cardputer ADV) get landscape versions of the
 // portrait screens (Home, Status, Zoom, Settings, Toys). Defined after drawToys().
 static bool landOnly(){ return ROT_PORTRAIT==ROT_LANDSCAPE; }
-static const uint16_t DIM_L=0x8400;   // dim yellow, for secondary text (landscape screens)
 static const int HDR_L=18;            // landscape header height
 static void drawIdleL(); static void drawStatusL(); static void drawZoomL(); static void drawSettingsL(); static void drawToysL();
 static void drawIdle(){
@@ -812,6 +995,7 @@ static void drawIdle(){
   } else {
     g.setTextSize(2); g.drawString("SCAN",6,140);
     { char rc[2]={(char)activeRadio,0}; g.drawString(rc,84,140); }
+    if(bt::on) g.drawString("BT",102,140);   // battery test logging
     if(!silentMode){ g.setTextColor(LK_RED,bg); g.drawString("TX",104,140); g.setTextColor(fg,bg); }   // Silent is OFF
     battGlyph(g,6,167,bat,chg);
     g.setTextSize(1); g.setTextColor((bat>=0&&bat<15&&!chg)?LK_RED:fg,bg);
@@ -839,22 +1023,40 @@ static void drawDetail(Det& d){
   snprintf(b,sizeof(b),"rssi:%d hits:%u seen:%lus",d.rssi,d.hits,(unsigned long)((millis()-d.firstSeen)/1000)); M5.Display.drawString(b,8,y);
 }
 // ---- menus / categories ----
-static const char* STATUS_ITEMS[]={"Log","Toys","Settings","Clear cache"};
-static const int STATUS_N=4;
-static const char* TOYS_ITEMS[]={"Waterfall","SSID Scan","Traffic","TV-B-Gone","Finder","GPS","Wardrive"};
-static int TOYS_N=5;   // 6 (adds GPS) with a Grove GPS port, 7 (adds Wardrive) with GPS and an SD slot; set in setup()
-// Settings rows, looked up by name. "SD Log" only on boards with a card slot (built in setup).
-static const char* SET_ALL[]={"Brightness","Shake","Volume","Alert Filt","Silent","SD Log","End of Line"};
-static const int SET_MAX=8; static const char* SET_ITEMS[SET_MAX]; static int SET_N=0;
-static void setRowsBuild(){ SET_N=0; for(const char* r:SET_ALL){ if(!strcmp(r,"SD Log")&&!sdlog::avail) continue; SET_ITEMS[SET_N++]=r; } }
+// Status menu, built in setup(): Wardrive and GPS are core features, so they sit here (not in Toys) on boards that
+// have them. Wardrive needs a GPS port and a card found at boot; GPS needs a Grove port.
+static const char* STATUS_ALL[]={"Log","Networks","Wardrive","GPS","Toys","Settings","About"};
+static const int STATUS_MAX=7; static const char* STATUS_ITEMS[STATUS_MAX]; static int STATUS_N=0;
+static void statusRowsBuild(){ STATUS_N=0; for(const char* r:STATUS_ALL){
+  if(!strcmp(r,"Wardrive")&&(!wd::avail||!gps::S.seen)) continue; if(!strcmp(r,"GPS")&&!gps::S.seen) continue; STATUS_ITEMS[STATUS_N++]=r; }
+  if(statusSel>=STATUS_N) statusSel=0; }
+// GPS and Wardrive appear once a GPS has answered (a few seconds after boot while the pin and baud
+// search runs), not merely because the board has a Grove port. They stay until the next reboot.
+// Toys, built in setup(): the radio toys only with the radio they drive.
+static const char* TOYS_ALL[]={"Waterfall","SSID Scan","Traffic","TV-B-Gone","Finder","Channels"};
+static const int TOYS_MAX=6; static const char* TOYS_ITEMS[TOYS_MAX]; static int TOYS_N=0;
+static void toysRowsBuild(){ TOYS_N=0; for(const char* r:TOYS_ALL){
+  if(!strcmp(r,"Waterfall")&&!ccPresent&&!nrfPresent) continue; if(!strcmp(r,"Traffic")&&!nrfPresent) continue;
+  if(!strcmp(r,"TV-B-Gone")&&B->irTx<0) continue; TOYS_ITEMS[TOYS_N++]=r; } }
+// Settings rows, looked up by name. "SD Log" and "Bat Test" only when a card answered at boot (built in setup).
+static const char* SET_ALL[]={"Brightness","Screen off","Theme","Shake","Sound","Volume","Alert Filt","Silent","Radios","SD Log","Bat Test","Clear ign","Clear Cache","End of Line"};
+static const int SET_MAX=16; static const char* SET_ITEMS[SET_MAX]; static int SET_N=0;
+static void setRowsBuild(){ SET_N=0; for(const char* r:SET_ALL){ if((!strcmp(r,"SD Log")||!strcmp(r,"Bat Test"))&&!sdlog::avail) continue; SET_ITEMS[SET_N++]=r; } }
 static bool setIs(int i,const char* n){ return i>=0&&i<SET_N&&!strcmp(SET_ITEMS[i],n); }
-static void setLabel(int i,char* b,size_t n){
+static void setLabel(int i,char* b,size_t n,bool narrow=false){
   if(setIs(i,"Brightness")) snprintf(b,n,"Bright:%s",BRIGHT_NAMES[brightIdx]);
+  else if(setIs(i,"Screen off")) snprintf(b,n,narrow?"Slp:%s":"Sleep:%s",SCROFF_NAMES[scrOffIdx]);
+  else if(setIs(i,"Theme")) snprintf(b,n,narrow?"Th:%s":"Theme:%s",THEMES[themeIdx].name);
   else if(setIs(i,"Shake")) snprintf(b,n,"Shake:%s",SHAKE_NAMES[shakeIdx]);
+  else if(setIs(i,"Sound")) snprintf(b,n,"Sound:%s",SOUND_NAMES[soundMode]);
   else if(setIs(i,"Volume")) snprintf(b,n,"Vol:%s",VOL_NAMES[volIdx]);
   else if(setIs(i,"Alert Filt")) snprintf(b,n,"Alert:%s",AF_NAMES[alertMinConf]);
   else if(setIs(i,"Silent")) snprintf(b,n,"Silent:%s",silentMode?"ON":"OFF");
-  else if(setIs(i,"SD Log")) snprintf(b,n,"SD Log:%s",!sdlog::on?"OFF":sdlog::present()?"ON":"NO CARD");
+  else if(setIs(i,"Radios")) snprintf(b,n,narrow?"Rad:%s":"Radio:%s",radiosAll?"ALL":"CYCLE");
+  else if(setIs(i,"Clear ign")) snprintf(b,n,narrow?"Unign:%d":"Clear ign:%d",ignoreN+ignSSIDN);
+  else if(setIs(i,"SD Log")) snprintf(b,n,narrow?"SD:%s":"SD Log:%s",!sdlog::on?"OFF":sdlog::present()?"ON":"NO CARD");
+  else if(setIs(i,"Clear Cache")&&narrow) snprintf(b,n,"Clr Cache");
+  else if(setIs(i,"Bat Test")) snprintf(b,n,narrow?"Bat:%s":"Bat Test:%s",bt::on?"ON":"OFF");
   else snprintf(b,n,"%s",SET_ITEMS[i]);
 }
 static bool setRed(int i){ return setIs(i,"Silent")&&!silentMode; }
@@ -875,8 +1077,8 @@ static void drawStatus(){
   snprintf(b,sizeof(b),"RFP:%s",(ccPresent||nrfPresent)?"YES":"NO"); g.drawString(b,96,35);
   g.drawFastHLine(6,50,123,AMBER);
   g.setTextSize(2);
-  for(int i=0;i<STATUS_N;i++){ int yy=58+i*30; bool sel=(i==statusSel);
-    if(sel){ g.fillRect(4,yy-2,127,24,AMBER); g.setTextColor(BG,AMBER);} else g.setTextColor(AMBER,BG);
+  for(int i=0;i<STATUS_N;i++){ int yy=58+i*23; bool sel=(i==statusSel);   // up to 7 rows
+    if(sel){ g.fillRect(4,yy-2,127,21,AMBER); g.setTextColor(BG,AMBER);} else g.setTextColor(AMBER,BG);
     g.drawString(STATUS_ITEMS[i],10,yy); }
   g.setTextSize(1); g.setTextColor(AMBER,BG); g.drawString("holdSIDE=baseline",6,224);
   g.pushSprite(0,0);
@@ -894,7 +1096,7 @@ static void drawZoom(){
 static void drawSettings(){
   if(landOnly()){ drawSettingsL(); return; }
   M5.Display.setRotation(ROT_PORTRAIT); M5.Display.fillScreen(BG);
-  if(setWarn==1){   // the warning before Silent goes OFF (the Stick has no Wardrive)
+  if(setWarn==1){   // the warning before Silent goes OFF (Wardrive's warning is its own landscape screen)
     static const char* W[]={"Wi-Fi scans will","send probe","requests.","","Nearby receivers","can log this","device being","here, and where."};
     M5.Display.setTextDatum(top_left); M5.Display.setTextColor(LK_RED,BG); M5.Display.setTextSize(2);
     M5.Display.drawString("SILENT",6,6); M5.Display.drawString("OFF?",6,26);
@@ -905,12 +1107,15 @@ static void drawSettings(){
   M5.Display.setTextColor(AMBER,BG); M5.Display.setTextDatum(top_left);
   M5.Display.setTextSize(2); M5.Display.drawString("SETTINGS",6,6);
   M5.Display.setTextSize(1); M5.Display.drawString("hold=change BACK=out",6,30);
-  for(int i=0;i<SET_N;i++){ int yy=54+i*28; bool sel=(i==setSel);
-    if(sel){ M5.Display.fillRect(4,yy-2,127,24,AMBER); M5.Display.setTextColor(BG,AMBER);} else M5.Display.setTextColor(AMBER,BG);
-    M5.Display.setTextSize(2); char b[24]; setLabel(i,b,sizeof(b));
+  // Up to 10 rows: 8 show at a time and the window follows the cursor, with a scroll bar when there are more.
+  const int VIS=8, step=22; int top=setSel-VIS+1; if(top<0) top=0; if(top>SET_N-VIS) top=SET_N>VIS?SET_N-VIS:0;
+  for(int i=top;i<SET_N&&i<top+VIS;i++){ int yy=50+(i-top)*step; bool sel=(i==setSel);
+    if(sel){ M5.Display.fillRect(4,yy-2,127,step-4,AMBER); M5.Display.setTextColor(BG,AMBER);} else M5.Display.setTextColor(AMBER,BG);
+    M5.Display.setTextSize(2); char b[24]; setLabel(i,b,sizeof(b),true);
     if(setRed(i)&&!sel) M5.Display.setTextColor(LK_RED,BG);
     M5.Display.drawString(b,10,yy); }
-  M5.Display.setTextSize(1); M5.Display.setTextColor(AMBER,BG); M5.Display.drawString("all settings saved",6,220);
+  if(SET_N>VIS){ int th=VIS*step-4, thumb=th*VIS/SET_N, pos=48+(th-thumb)*top/(SET_N-VIS);
+    M5.Display.drawRect(132,48,3,th,AMBER); M5.Display.fillRect(132,pos,3,thumb,AMBER); }
 }
 static void drawListL(); static void drawItemL(); static void drawAttackL(); static void drawSsidL();
 static void drawTvbgL(); static void drawFinderListL(); static void drawFinderLockL();
@@ -1024,7 +1229,7 @@ static void wfInit(){ lastFramePcL=false; memset(wfOcc,0,sizeof(float)*WFCOLS); 
   }
   M5.Display.setRotation(ROT_LANDSCAPE); M5.Display.fillScreen(BG);
   M5.Display.setTextColor(AMBER,BG); M5.Display.setTextDatum(top_left); M5.Display.setTextSize(1);
-  M5.Display.drawString(wfSource==0?"2.4GHz   MAIN=band BACK=out":"433MHz   MAIN=band BACK=out",4,2);
+  M5.Display.drawString(wfSource==0?"2.4GHz   MAIN=band BACK=out":wfSource==2?"915MHz   MAIN=band BACK=out":"433MHz   MAIN=band BACK=out",4,2);
   wfEnsure();
   if(wfSource==0){ M5.Display.setTextColor(0x7BEF,BG); M5.Display.drawString("1",22,12); M5.Display.drawString("6",72,12); M5.Display.drawString("11",120,12); } // WiFi ch ticks
 }
@@ -1054,8 +1259,9 @@ static void drawToys(){
   g.setTextSize(2); g.drawString("TOYS",6,6);
   g.setTextSize(1); g.drawString("FRONT=move hold=open",6,28);
   g.setTextSize(2);
-  for(int i=0;i<TOYS_N;i++){ int yy=48+i*32; bool sel=(i==toysSel);
-    if(sel){ g.fillRect(4,yy-2,127,26,AMBER); g.setTextColor(BG,AMBER);} else g.setTextColor(AMBER,BG);
+  int step=32;
+  for(int i=0;i<TOYS_N;i++){ int yy=48+i*step; bool sel=(i==toysSel);
+    if(sel){ g.fillRect(4,yy-2,127,step-6,AMBER); g.setTextColor(BG,AMBER);} else g.setTextColor(AMBER,BG);
     g.drawString(TOYS_ITEMS[i],10,yy); }
   g.pushSprite(0,0);
 }
@@ -1091,8 +1297,8 @@ template<class G> static void headerL(G& g,const char* title,uint16_t tc=AMBER){
   g.fillRect(0,0,240,HDR_L,BG);
   g.setTextSize(1); g.setFont(&fonts::FreeSansBold9pt7b); g.setTextColor(tc,BG); g.setTextDatum(middle_left);
   battGlyph(g,216,3,M5.Power.getBatteryLevel(),M5.Power.isCharging());
-  char r[28]; snprintf(r,sizeof(r),"%s%s%s%s%c",screenLock?"LOCK  ":"",silentMode?"":"TX  ",wd::on?"WD  ":"",muted?"MUTE  ":"",(char)activeRadio);   // TX = Silent OFF, WD = wardriving
-  // Title: if it would run into the markers, drop its tail after a double space ("STATUS  v0.61b").
+  char r[28]; snprintf(r,sizeof(r),"%s%s%s%s%s%c",screenLock?"LOCK  ":"",silentMode?"":"TX  ",wd::on?"WD  ":"",bt::on?"BT  ":"",muted?"MUTE  ":"",(char)activeRadio);   // TX = Silent OFF, WD = wardriving, BT = battery test
+  // Title: if it would run into the markers, drop its tail after a double space ("STATUS  v0.69b").
   g.setFont(&fonts::Font2); int room=210-g.textWidth(r)-8; g.setFont(&fonts::FreeSansBold9pt7b);
   char t[32]; snprintf(t,sizeof(t),"%s",title);
   if(g.textWidth(t)+3>room){ char* sp=strstr(t,"  "); if(sp) *sp=0; }
@@ -1198,7 +1404,7 @@ static void drawSettingsL(){
   menuL("SETTINGS",rp,nullptr,SET_N,setSel,col);
 }
 static void drawToysL(){ menuL("TOYS",TOYS_ITEMS,nullptr,TOYS_N,toysSel); }
-// GPS status (fixed-landscape boards with a Grove GPS). Big rows: fix and satellites, latitude,
+// GPS status (boards with a Grove GPS; landscape on the Stick too, like the waterfall). Big rows: fix and satellites, latitude,
 // longitude, altitude and HDOP, then time, port and data counters.
 static void drawGps(){
   M5.Display.setRotation(ROT_LANDSCAPE); pcLEnsure();
@@ -1425,11 +1631,23 @@ static void drawSilentWarnL(){
   static const char* W[]={"Wi-Fi scans will send probe requests.","Nearby receivers can log this device","being here, and where.","Bluetooth stays listen-only."};
   static const char* D[]={"Saves every Wi-Fi network and","Bluetooth device heard, with its","GPS position, to the SD card.","It shows where you went. Never sent."};
   for(int i=0;i<4;i++) g.drawString((w?D:W)[i],4,HDR_L+6+i*18);
-  hintL(w?"Enter = start    Esc = cancel":"Enter = turn off    Esc = keep silent");
+  if(B->cardputer) hintL(w?"Enter = start    Esc = cancel":"Enter = turn off    Esc = keep silent");
+  else hintL(w?"hold FRONT = start   SIDE = cancel":"hold FRONT = turn off   SIDE = keep");
   g.pushSprite(0,0);
 }
-// Wardrive (Toys > Wardrive): the privacy warning, then the live count. Refreshed every second.
+// Wardrive (Status > Wardrive): the privacy warning, then the live count. Refreshed every second.
+// A line too long for its width scrolls sideways (a ticker) instead of being cut or squeezed.
+// marqueeOn tells the loop to redraw that screen often enough to move it.
+static bool marqueeOn=false;
+template<class G> static void marqueeL(G& g,const char* t,int x,int y,int w,int h){
+  int tw=g.textWidth(t);
+  if(tw<=w){ g.drawString(t,x,y); return; }
+  marqueeOn=true; const int gap=40, span=tw+gap; int off=(int)((millis()/25)%span);   // 40 px a second
+  g.setClipRect(x,y,w,h); g.drawString(t,x-off,y); g.drawString(t,x-off+span,y); g.clearClipRect();
+}
+// Wardrive: the privacy warning, then the live count. Refreshed every second (faster while a line scrolls).
 static void drawWardriveL(){
+  marqueeOn=false;
   if(wdAsk){ drawSilentWarnL(); return; }
   if(!pcLBegin("WARDRIVE")) return;
   auto& g=pcL; g.setTextDatum(top_left); char b[48];
@@ -1445,14 +1663,14 @@ static void drawWardriveL(){
   else snprintf(b,sizeof b,"+%lu in the last minute    %lu:%02lu h",(unsigned long)wd::lastMinute(),(unsigned long)(el/3600),(unsigned long)(el/60%60));
   g.drawString(b,4,HDR_L+48);
   int ai=alarmActive()?activeAttackIdx():-1;
-  if(ai>=0){ g.setTextColor(LK_RED,BG); snprintf(b,sizeof b,"ALERT %s   A = ack",dets[ai].name[0]?dets[ai].name:dets[ai].label); }
+  if(ai>=0){ g.setTextColor(LK_RED,BG); snprintf(b,sizeof b,"ALERT %s   %s",dets[ai].name[0]?dets[ai].name:dets[ai].label,B->cardputer?"A = ack":"2-tap = ack"); }
   else snprintf(b,sizeof b,"CAM %u  ALPR %u  DRN %u  HAK %u  TRK %u",wdNeat[0],wdNeat[1],wdNeat[2],wdNeat[3],wdNeat[4]);
-  g.drawString(b,4,HDR_L+66);
+  marqueeL(g,b,4,HDR_L+66,232,17);   // scrolls when it does not fit (the StickS3 cut off TRK)
   g.setTextColor(DIM_L,BG);
   if(wd::lastName[0]){ snprintf(b,sizeof b,"last: %s",wd::lastName); fitString(g,b,4,HDR_L+84,232); }
   else if(wd::path[0]) g.drawString(wd::path+5,4,HDR_L+84);
   g.setFont(&fonts::Font0);
-  hintL("Esc = stop    L = lock    H = keys");
+  hintL(B->cardputer?"Esc = stop    L = lock    H = keys":"SIDE = stop    hold both = lock");
   g.pushSprite(0,0);
 }
 // Name in 12pt, then up to three Font2 lines: what it is, its id, signal and age.
@@ -1469,7 +1687,7 @@ static void detailBodyL(const Det& d,uint16_t nameCol){
 static void drawListL(){
   static int idxs[MAXDET]; int n; logIdxs(n,idxs);
   char title[24]; snprintf(title,sizeof(title),"%s  %d",logFilter<0?"LOG":catName((Cat)logFilter),n);
-  if(n==0){ static const char* none[]={"nothing here"}; static const uint16_t dim[]={DIM_L}; menuL(title,none,nullptr,1,-1,dim); return; }
+  if(n==0){ static const char* none[]={"nothing here"}; const uint16_t dim[]={DIM_L}; menuL(title,none,nullptr,1,-1,dim); return; }
   if(listSel>=n) listSel=n-1;
   struct F{ static void row(int r,char* L,char* R,uint16_t& c){ const Det& d=dets[idxs[r]]; const char* nm=d.name[0]?d.name:d.label;
     snprintf(L,ROWL,"%s %s",catTag[d.cat],nm);
@@ -1502,7 +1720,7 @@ static void drawAttackL(){
 }
 static void drawSsidL(){
   char title[16]; snprintf(title,sizeof(title),"SSIDs  %d",ssidN);
-  if(ssidN==0){ static const char* r[]={"scanning..."}; static const uint16_t dim[]={DIM_L}; menuL(title,r,nullptr,1,-1,dim); return; }
+  if(ssidN==0){ static const char* r[]={"scanning..."}; const uint16_t dim[]={DIM_L}; menuL(title,r,nullptr,1,-1,dim); return; }
   if(ssidSel>=ssidN) ssidSel=ssidN-1;
   struct F{ static void row(int i,char* L,char* R,uint16_t& c){ const SsidRow& s=ssidRows[i];
     snprintf(L,ROWL,"%s",s.ssid[0]?s.ssid:"(hidden)"); snprintf(R,ROWR,"%s%d c%d",s.open?"O ":"",s.rssi,s.ch);
@@ -1527,7 +1745,7 @@ static void drawTvbgL(){
 static void drawFinderListL(){
   static int idxs[MAXDET]; int n=finderList(idxs,MAXDET);
   char title[16]; snprintf(title,sizeof(title),"FINDER  %d",n);
-  if(n==0){ static const char* r[]={"no BLE targets yet","let it scan"}; static const uint16_t dim[]={DIM_L,DIM_L}; menuL(title,r,nullptr,2,-1,dim); return; }
+  if(n==0){ static const char* r[]={"no BLE targets yet","let it scan"}; const uint16_t dim[]={DIM_L,DIM_L}; menuL(title,r,nullptr,2,-1,dim); return; }
   if(finderSel>=n) finderSel=n-1; if(finderSel<0) finderSel=0;
   struct F{ static void row(int r,char* L,char* R,uint16_t&){ const Det& d=dets[idxs[r]];
     if(d.name[0]&&strcmp(d.name,d.label)) snprintf(L,ROWL,"%s %s %s",catTag[d.cat],d.label,d.name);
@@ -1560,12 +1778,111 @@ static void drawFinderLockL(){
   g.pushSprite(0,0);
 }
 static void drawFinder(){ if(finderLocked) drawFinderLock(); else drawFinderList(); }
+// ---- Networks and Channels screens (both boards draw them landscape) ----
+static NetRow netUi[NET_MAX], netCur; static int netUiN=0, netSel=0; static uint32_t netUiSeq=0xFFFFFFFFu;
+static bool netsPull(){ if(netSeq==netUiSeq) return false;
+  portENTER_CRITICAL(&netMux); memcpy(netUi,netPub,sizeof(NetRow)*netPubN); netUiN=netPubN; netUiSeq=netSeq; portEXIT_CRITICAL(&netMux);
+  if(netSel>=netUiN) netSel=netUiN?netUiN-1:0; return true; }
+static const char* secLong(uint8_t e){ switch(e){
+    case WIFI_AUTH_OPEN: return "Open (no password)";
+    case WIFI_AUTH_WEP: return "WEP";
+    case WIFI_AUTH_WPA_PSK: return "WPA (the first one)";
+    case WIFI_AUTH_WPA2_PSK: return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA2, WPA allowed";
+    case WIFI_AUTH_WPA3_PSK: return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2 + WPA3";
+    case WIFI_AUTH_OWE: return "Enhanced Open (OWE)";
+    case WIFI_AUTH_WPA_ENTERPRISE: return "WPA Enterprise (old)";
+    case WIFI_AUTH_WPA2_ENTERPRISE: case WIFI_AUTH_WPA3_ENT_192: return "Enterprise";
+    default: return "other"; } }
+static const char* secAbout(uint8_t e){ switch(e){
+    case WIFI_AUTH_OPEN: return "Anyone can join and traffic is not encrypted over the air. Use a VPN for anything private.";
+    case WIFI_AUTH_WEP: return "Broken since 2001 and cracked in minutes. Treat it as open.";
+    case WIFI_AUTH_WPA_PSK: case WIFI_AUTH_WPA_ENTERPRISE: return "Old and weak. Better than WEP, worse than WPA2. Time for the owner to upgrade.";
+    case WIFI_AUTH_WPA2_PSK: case WIFI_AUTH_WPA_WPA2_PSK: return "The common standard. Safe with a strong password. Weak ones can be guessed offline.";
+    case WIFI_AUTH_WPA3_PSK: case WIFI_AUTH_WPA2_WPA3_PSK: return "The newest. Resists offline password guessing.";
+    case WIFI_AUTH_OWE: return "No password, but traffic is still encrypted. Better than plain open.";
+    case WIFI_AUTH_WPA2_ENTERPRISE: case WIFI_AUTH_WPA3_ENT_192: return "Each person logs in with their own account. Common at work and school.";
+    default: return ""; } }
+// Word wrap into lines of width w, at most maxL lines.
+template<class G> static void wrapL(G& g,const char* t,int x,int y,int w,int lh,int maxL){
+  char line[64]; int n=0;
+  while(*t && maxL>0){ int len=0, cut=0;
+    while(t[len] && len<(int)sizeof(line)-1){ memcpy(line,t,len+1); line[len+1]=0; if(g.textWidth(line)>w) break; if(t[len]==' ') cut=len; len++; }
+    if(!t[len]) cut=len; else if(!cut) cut=len;
+    memcpy(line,t,cut); line[cut]=0; g.drawString(line,x,y); y+=lh; maxL--; n++;
+    t+=cut; while(*t==' ') t++; } }
+static void drawNetsL(){
+  netsPull(); int weak=0; for(int i=0;i<netUiN;i++) if(weakEnc(netUi[i].enc)) weak++;
+  char title[28]; if(weak) snprintf(title,sizeof title,"NETS %d  %d WEAK",netUiN,weak); else snprintf(title,sizeof title,"NETS %d",netUiN);   // tail drops if the markers need the room
+  if(!netUiN){ static const char* r[]={"none heard yet","listening each round"}; const uint16_t dim[]={DIM_L,DIM_L}; menuL(title,r,nullptr,2,-1,dim); return; }
+  struct F{ static void row(int i,char* L,char* R,uint16_t& c){ const NetRow& x=netUi[i];
+    snprintf(L,ROWL,"%s",x.ssid[0]?x.ssid:"(hidden)"); snprintf(R,ROWR,"%d c%d",x.rssi,x.ch);
+    c=weakEnc(x.enc)?LK_RED:(x.ssid[0]?AMBER:DIM_L); } };
+  menuLF(title,netUiN,netSel,F::row);
+}
+static void drawNetInfoL(){
+  const NetRow& x=netCur; bool wk=weakEnc(x.enc); char b[64];
+  if(!pcLBegin("NETWORK")) return; auto& g=pcL;
+  g.setFont(&fonts::FreeSansBold12pt7b); g.setTextColor(wk?LK_RED:AMBER,BG); g.setTextDatum(top_left);
+  fitString(g,x.ssid[0]?x.ssid:"(hidden)",4,HDR_L+3,232);
+  g.setFont(&fonts::Font2); g.setTextColor(AMBER,BG);
+  snprintf(b,sizeof b,"%02X:%02X:%02X:%02X:%02X:%02X   ch %d   %d dBm",x.bssid[0],x.bssid[1],x.bssid[2],x.bssid[3],x.bssid[4],x.bssid[5],x.ch,x.rssi);
+  fitString(g,b,4,HDR_L+31,232);
+  snprintf(b,sizeof b,"Security: %s%s",secLong(x.enc),wk?"  (weak)":""); g.setTextColor(wk?LK_RED:AMBER,BG); fitString(g,b,4,HDR_L+47,232);
+  g.setTextColor(DIM_L,BG); wrapL(g,secAbout(x.enc),4,HDR_L+65,232,16,3);
+  g.setFont(&fonts::Font0); g.pushSprite(0,0);
+}
+// About (Status > About, from FUD-Boy): what this unit is and how it is doing. Scrolls.
+static int aboutSel=0; static const int ABOUT_N=18;
+static void aboutRow(int i,char* L,char* R,uint16_t& c){
+  auto kv=[&](const char* k,const char* v){ snprintf(L,ROWL,"%s",k); snprintf(R,ROWR,"%s",v); };
+  char v[ROWR];
+  switch(i){
+    case 0: kv("Firmware",FUD_VERSION); break;
+    case 1: snprintf(L,ROWL,"%s",B->name); break;
+    case 2: snprintf(v,sizeof v,"%d%%%s",M5.Power.getBatteryLevel(),M5.Power.isCharging()?" chg":""); kv("Battery",v); break;
+    case 3: snprintf(v,sizeof v,"%d mV",M5.Power.getBatteryVoltage()); kv("Cell",v); break;
+    case 4: kv("CC1101",ccPresent?"yes":"no"); break;
+    case 5: kv("nRF24",nrfPresent?"yes":"no"); break;
+    case 6: kv("SD card",!sdlog::avail?"--":sdlog::present()?"ok":"none"); break;
+    case 7: kv("GPS",!gps::S.enabled?"--":gps::fixed()?"fix":gps::S.found?"no fix":"none"); break;
+    case 8: kv("Radios",radiosAll?"ALL":"CYCLE"); break;
+    case 9: snprintf(v,sizeof v,"%lu",(unsigned long)scanCycles); kv("Rounds",v); break;
+    case 10: snprintf(v,sizeof v,"%uk",(unsigned)(ESP.getFreeHeap()/1024)); kv("Heap",v); break;
+    case 11: if(ESP.getPsramSize()) snprintf(v,sizeof v,"%uk",(unsigned)(ESP.getFreePsram()/1024)); else snprintf(v,sizeof v,"%uk",(unsigned)(ESP.getMinFreeHeap()/1024));
+             kv(ESP.getPsramSize()?"PSRAM":"Heap low",v); break;
+    case 12: { uint32_t m=millis()/60000; snprintf(v,sizeof v,"%luh %02lum",(unsigned long)(m/60),(unsigned long)(m%60)); kv("Up",v); break; }
+    case 13: kv("Silent",silentMode?"ON":"OFF"); if(!silentMode) c=LK_RED; break;
+    case 14: kv("thoughtfix","GPL-3.0"); c=DIM_L; break;
+    case 15: snprintf(L,ROWL,"FUD-Boy, FUD-Deck"); c=DIM_L; break;
+    case 16: snprintf(L,ROWL,"SquachWatch-CYD"); c=DIM_L; break;
+    case 17: snprintf(L,ROWL,"OUI-SPY Pwnagotchi"); c=DIM_L; break;
+  } }
+static void drawAboutL(){ menuLF("ABOUT",ABOUT_N,aboutSel,aboutRow); }
+static void drawChansL(){
+  if(!pcLBegin("CHANNELS")) return; auto& g=pcL; char b[40];
+  int last=(actSeen[12]||actSeen[13])?13:11, mx=10, busy=0;
+  for(int c=1;c<=last;c++) if(actSeen[c]){ if(actFps[c]>mx) mx=actFps[c]; if(!busy||actFps[c]>actFps[busy]) busy=c; }
+  mx=((mx+9)/10)*10;
+  const int top=HDR_L+4, base=134-32, bw=240/last;
+  g.setFont(&fonts::Font2); g.setTextDatum(top_center);
+  for(int c=1;c<=last;c++){ int x=(c-1)*bw;
+    g.drawFastHLine(x+2,base,bw-4,DIM_L);
+    if(actSeen[c]){ int h=actFps[c]*(base-top)/mx; if(h>base-top) h=base-top; if(h>0) g.fillRect(x+3,base-h,bw-6,h,c==busy?AMBER:DIM_L); }
+    snprintf(b,sizeof b,"%d",c); g.setTextColor(actSeen[c]?AMBER:DIM_L,BG); g.drawString(b,x+bw/2,base+2); }
+  g.setTextDatum(top_left); g.setFont(&fonts::Font0);
+  if(busy) snprintf(b,sizeof b,"busiest ch %d, %u frames/s",busy,actFps[busy]); else snprintf(b,sizeof b,"waiting for a listen...");
+  hintL(b);
+  g.pushSprite(0,0);
+}
 static void redraw(){ lastFramePcL=false; switch(mode){
     case MODE_IDLE:drawIdle();break; case MODE_STATUS:drawStatus();break; case MODE_ZOOM:drawZoom();break;
     case MODE_SETTINGS:drawSettings();break; case MODE_LIST:drawList();break; case MODE_ITEM:drawItem();break;
     case MODE_ATTACK:drawAttack();break; case MODE_WATERFALL:wfInit();break; case MODE_TOYS:drawToys();break;
     case MODE_SSID:drawSsid();break; case MODE_TRAFFIC:trafInit();break; case MODE_TVBG:drawTvbg();break;
-    case MODE_FINDER:drawFinder();break; case MODE_GPS:drawGps();break; case MODE_HELP:drawHelpL();break; case MODE_WARDRIVE:drawWardriveL();break; } uiDirty=false; }
+    case MODE_FINDER:drawFinder();break; case MODE_GPS:drawGps();break; case MODE_HELP:drawHelpL();break; case MODE_WARDRIVE:drawWardriveL();break;
+    case MODE_NETS:drawNetsL();break; case MODE_NETINFO:drawNetInfoL();break; case MODE_CHANS:drawChansL();break; case MODE_ABOUT:drawAboutL();break; } uiDirty=false; }
 
 // ---- Home idle wheel/radar (vector only, same idea as FUD-Deck) ----
 // Now and then on a calm Home, Zuse's features spin one eased turn inside the rim, or a radar
@@ -1606,35 +1923,38 @@ static void goHome(){ mode=MODE_IDLE; textZoom=false; setWarn=0; logFilter=-1; u
 static void openAttack(){ attackShow=activeAttackIdx(); ackAll(true); mode=MODE_ATTACK; textZoom=false; uiDirty=true; }
 // SNOOZE ALL: baseline the current environment (everything known stops alerting; NEW still alerts).
 static void snoozeAll(){ for(auto&d:dets) if(d.used){ d.acked=true; d.alarm=false; d.escalated=true; } dispFace=nullptr; playRiff(RIFF_BASE,NELEM(RIFF_BASE),110); toast("BASELINED"); uiDirty=true; } // Zuse: "Your move, Flynn" (riff 5)
-static void toggleMute(){ muted=!muted; prefs.putBool("mute",muted); M5.Speaker.tone(muted?500:1400,60);
-  dispFace=muted?"neutralface":"grinningface"; dispUntil=millis()+DISP_MS; toast(muted?"MUTED":"SOUND ON"); uiDirty=true; }
-static void flushCaches(){ for(auto&d:dets) d=Det(); cntCam=cntHak=cntAtk=cntTrk=cntDrn=cntSub=0; dispFace=nullptr; lastDetection=millis(); mode=MODE_IDLE; M5.Speaker.tone(1000,90); toast("CACHE CLEARED"); uiDirty=true; } // keeps mute + ignore
+static void setSound(int m){ soundMode=m; muted=m>0; }
+// ON -> BTN -> MUTE -> ON. The beep plays at the new setting, so MUTE is silent.
+static void cycleSound(){ setSound((soundMode+1)%3); prefs.putInt("sound",soundMode); beep(muted?500:1400,60);
+  dispFace=muted?"neutralface":"grinningface"; dispUntil=millis()+DISP_MS; toast(soundMode==0?"SOUND ON":soundMode==1?"BUTTONS ONLY":"ALL MUTED"); uiDirty=true; }
+static void flushCaches(){ for(auto&d:dets) d=Det(); cntCam=cntHak=cntAtk=cntTrk=cntDrn=cntSub=0; dispFace=nullptr; lastDetection=millis(); mode=MODE_IDLE; beep(1000,90); toast("CACHE CLEARED"); uiDirty=true; } // keeps mute + ignore
 static void cycleBright(){ brightIdx=(brightIdx+1)%4; prefs.putInt("bright",brightIdx); userBright=BRIGHT_LEVELS[brightIdx]; M5.Display.setBrightness(userBright); }
 // scroll down through the ladder (louder -> quieter), wrap MUTE back to MAX.
 static void cycleVol(){ volIdx=(volIdx+1)%VOL_N; prefs.putInt("vol",volIdx);
-  M5.Speaker.setVolume(applyVol(80)); if(VOL_PCT[volIdx]) M5.Speaker.tone(1400,90); } // beep preview at the new level
+  M5.Speaker.setVolume(applyVol(80)); if(VOL_PCT[volIdx]) beep(1400,90); } // beep preview at the new level
 static void setSilent(bool on){ silentMode=on; setWarn=0; prefs.putBool("silent",on); toast(on?"SILENT ON":"SILENT OFF"); }
-static void cycleShake(){ shakeIdx=(shakeIdx+1)%SHAKE_N; prefs.putInt("shake",shakeIdx); M5.Speaker.tone(1200,50); }
-static void cycleAlertFilt(){ alertMinConf=(alertMinConf+1)%AF_N; prefs.putInt("alf",alertMinConf); M5.Speaker.tone(1200,50); }
-static bool wfHas915(){ return ccPresent && B->cardputer; }
+static void cycleScrOff(){ scrOffIdx=(scrOffIdx+1)%SCROFF_N; prefs.putInt("scroff",scrOffIdx); beep(1200,50); wake(interactHold()); }
+static void cycleShake(){ shakeIdx=(shakeIdx+1)%SHAKE_N; prefs.putInt("shake",shakeIdx); beep(1200,50); }
+static void cycleAlertFilt(){ alertMinConf=(alertMinConf+1)%AF_N; prefs.putInt("alf",alertMinConf); beep(1200,50); }
+static bool wfHas915(){ return ccPresent; }
 static void openWaterfall(){ if(nrfPresent||ccPresent){ wfSource=nrfPresent?0:1; mode=MODE_WATERFALL; wfInit(); uiDirty=true; } }
 static void detectDoubleTap(){  // double-tap anywhere = ack + clear the current alert, go home
   if(screenLock) return;         // locked: in a pocket, a bump is not an ack
   if(M5.BtnA.isPressed()||M5.BtnB.isPressed()){ lastTap=prevTap=0; return; }
   float ax=0,ay=0,az=0; M5.Imu.getAccel(&ax,&ay,&az); float mag=sqrtf(ax*ax+ay*ay+az*az); uint32_t now=millis();
   if(fabsf(mag-1.0f)>1.8f && now-lastTap>150){ prevTap=lastTap; lastTap=now;
-    if(lastTap-prevTap<600 && prevTap!=0){ prevTap=0; lastTap=0; if(alarmActive()){ ackAll(true); goHome(); } } }
+    if(lastTap-prevTap<600 && prevTap!=0){ prevTap=0; lastTap=0; if(alarmActive()){ ackAll(true); if(mode!=MODE_WARDRIVE) goHome(); } } }   // a bump must not end Wardrive
 }
 // Gesture actions, shared by the StickS3 buttons and the Cardputer keyboard. Bodies unchanged
 // from the button handler they came from.
 // SIDE hold = HOME (exceptions: home->STATUS, status->baseline)
 static void actSideHold(){
-    if(mode==MODE_IDLE){ mode=MODE_STATUS; statusSel=0; M5.Speaker.tone(1400,40); uiDirty=true; } // home side-hold = settings/status
+    if(mode==MODE_IDLE){ mode=MODE_STATUS; statusSel=0; beep(1400,40); uiDirty=true; } // home side-hold = settings/status
     else if(mode==MODE_STATUS){ snoozeAll(); }
-    else { goHome(); M5.Speaker.tone(900,50); }
+    else { goHome(); beep(900,50); }
 }
 // SIDE short = BACK
-static void actSideShort(){ M5.Speaker.tone(900,45);
+static void actSideShort(){ beep(900,45);
       switch(mode){
         case MODE_IDLE:     mode=MODE_ZOOM; zoomCat=0; break;   // home side-tap = zoom
         case MODE_LIST:     if(logFilter>=0) mode=MODE_ZOOM; else goHome(); break;
@@ -1643,29 +1963,34 @@ static void actSideShort(){ M5.Speaker.tone(900,45);
         case MODE_TOYS:     mode=MODE_STATUS; break;
         case MODE_WATERFALL: case MODE_SSID: case MODE_TRAFFIC: case MODE_TVBG: tvbgFiring=false; mode=MODE_TOYS; break;
         case MODE_FINDER: if(finderLocked) finderLocked=false; else mode=MODE_TOYS; break;  // back: unlock to list, then out
-        case MODE_GPS:      mode=MODE_TOYS; break;
-        case MODE_WARDRIVE: wdAsk=false; mode=MODE_TOYS; break;   // stop (or cancel the warning); the file is flushed
+        case MODE_GPS:      mode=MODE_STATUS; break;
+        case MODE_WARDRIVE: wdAsk=false; mode=MODE_STATUS; break;   // stop (or cancel the warning); the file is flushed
+        case MODE_CHANS:    mode=MODE_TOYS; break;
+        case MODE_NETS: case MODE_ABOUT: mode=MODE_STATUS; break;
+        case MODE_NETINFO:  mode=MODE_NETS; break;
         default:            goHome(); break;   // STATUS, ZOOM, ATTACK -> home
       }
   uiDirty=true;
 }
 // FRONT hold = SELECT (exception: home->mute; detail->zoom)
-static void actFrontHold(){ int idxs[MAXDET],n; M5.Speaker.tone(1600,45);
+static void actFrontHold(){ int idxs[MAXDET],n; beep(1600,45);
     switch(mode){
-      case MODE_IDLE: toggleMute(); break;
+      case MODE_IDLE: cycleSound(); break;
       case MODE_STATUS: { const char* it=STATUS_ITEMS[statusSel];
         if(!strcmp(it,"Log")){ logFilter=-1; mode=MODE_LIST; listSel=listTop=0; }
+        else if(!strcmp(it,"Networks")){ netsPull(); netSel=0; mode=MODE_NETS; }
+        else if(!strcmp(it,"Wardrive")){ mode=MODE_WARDRIVE; wdAsk=true; for(auto& k:wdNeat) k=0; }
+        else if(!strcmp(it,"GPS")){ mode=MODE_GPS; }
         else if(!strcmp(it,"Toys")){ mode=MODE_TOYS; toysSel=0; }
-        else if(!strcmp(it,"Settings")){ mode=MODE_SETTINGS; setSel=0; setWarn=0; }
-        else if(!strcmp(it,"Clear cache")){ flushCaches(); } break; }
+        else if(!strcmp(it,"About")){ mode=MODE_ABOUT; aboutSel=0; }
+        else if(!strcmp(it,"Settings")){ mode=MODE_SETTINGS; setSel=0; setWarn=0; } break; }
       case MODE_WARDRIVE: if(wdAsk){ wdAsk=false; toast("WARDRIVING"); } break;   // Enter on the warning starts it
       case MODE_TOYS: { const char* t=TOYS_ITEMS[toysSel];
         if(!strcmp(t,"Waterfall")) openWaterfall();
         else if(!strcmp(t,"SSID Scan")){ mode=MODE_SSID; ssidSel=ssidTop=0; ssidN=0; ssidLast=0; }
         else if(!strcmp(t,"Traffic")){ mode=MODE_TRAFFIC; trafPeak=trafNow=0; }
         else if(!strcmp(t,"TV-B-Gone")){ mode=MODE_TVBG; tvbgFiring=false; tvbgIdx=0; }
-        else if(!strcmp(t,"GPS")){ mode=MODE_GPS; }
-        else if(!strcmp(t,"Wardrive")){ mode=MODE_WARDRIVE; wdAsk=true; for(auto& k:wdNeat) k=0; }
+        else if(!strcmp(t,"Channels")){ mode=MODE_CHANS; }
         else if(!strcmp(t,"Finder")){ mode=MODE_FINDER; finderLocked=false; finderSel=finderTop=0; finderHas=false; finderSmooth=finderBaseline=-100; } break; }
       case MODE_FINDER: if(!finderLocked){ int fi[MAXDET],fn=finderList(fi,MAXDET);
           if(fn) lockFinder(dets[fi[finderSel<fn?finderSel:0]]); } break;
@@ -1679,23 +2004,33 @@ static void actFrontHold(){ int idxs[MAXDET],n; M5.Speaker.tone(1600,45);
         else mode=MODE_LIST;   // Back
         break; }
       case MODE_ATTACK: textZoom=!textZoom; break;        // detail zoom toggle
+      case MODE_NETS: if(netUiN){ netCur=netUi[netSel<netUiN?netSel:0]; mode=MODE_NETINFO; } break;   // a copy: the list may refresh
+      case MODE_NETINFO: mode=MODE_NETS; break;
+      case MODE_ABOUT: mode=MODE_STATUS; break;
       case MODE_SETTINGS:
         if(setWarn==1) setSilent(false);                                // confirmed on the warning screen
-        else if(setIs(setSel,"Brightness")) cycleBright(); else if(setIs(setSel,"Shake")) cycleShake(); else if(setIs(setSel,"Volume")) cycleVol(); else if(setIs(setSel,"Alert Filt")) cycleAlertFilt();
+        else if(setIs(setSel,"Sound")) cycleSound();
+        else if(setIs(setSel,"Clear Cache")) flushCaches();                // clears the detections and goes Home
+        else if(setIs(setSel,"Brightness")) cycleBright(); else if(setIs(setSel,"Shake")) cycleShake(); else if(setIs(setSel,"Screen off")) cycleScrOff(); else if(setIs(setSel,"Theme")){ applyTheme(themeIdx+1); prefs.putInt("theme",themeIdx); beep(1200,50); } else if(setIs(setSel,"Volume")) cycleVol(); else if(setIs(setSel,"Alert Filt")) cycleAlertFilt();
         else if(setIs(setSel,"Silent")){ if(silentMode) setWarn=1; else setSilent(true); }   // OFF warns first, ON is instant
+        else if(setIs(setSel,"Radios")){ radiosAll=!radiosAll; prefs.putBool("radios",radiosAll); toast(radiosAll?"ALL RADIOS":"ONE AT A TIME"); }
+        else if(setIs(setSel,"Clear ign")){ if(ignoreN+ignSSIDN){ clearIgnores(); beep(1000,90); toast("IGNORES CLEARED"); } else toast("NONE SAVED"); }
         else if(setIs(setSel,"SD Log")){ sdlog::setOn(!sdlog::on); toast(sdlog::on?"SD LOG ON":"SD LOG OFF"); }
+        else if(setIs(setSel,"Bat Test")){ bt::setOn(!bt::on); toast(bt::on?"BAT TEST ON":"BAT TEST OFF"); }
         else { if(g_songOn) stopSong(); else playSong(); } break;
       default: break;
     }
   uiDirty=true;
 }
 // FRONT short = NEXT (context: home alert->attack/else log; detail zoom exits on a tap)
-static void actFrontShort(){ int idxs[MAXDET],n; M5.Speaker.tone(1300,35);
+static void actFrontShort(){ int idxs[MAXDET],n; beep(1300,35);
       switch(mode){
         case MODE_IDLE: if(alarmActive()) openAttack(); else { logFilter=-1; mode=MODE_LIST; listSel=listTop=0; } break;
         case MODE_STATUS: statusSel=(statusSel+1)%STATUS_N; break;
         case MODE_TOYS: toysSel=(toysSel+1)%TOYS_N; break;
         case MODE_SSID: if(ssidN) ssidSel=(ssidSel+1)%ssidN; break;
+        case MODE_NETS: if(netUiN) netSel=(netSel+1)%netUiN; break;
+        case MODE_ABOUT: aboutSel=(aboutSel+1)%ABOUT_N; break;
         case MODE_TVBG: if(!tvbgFiring){ tvbgFiring=true; tvbgIdx=0; } break;   // FRONT = fire
         case MODE_FINDER: if(finderLocked) finderBaseline=finderSmooth;        // FRONT: reset trend, or next target
                           else { int fi[MAXDET],fn=finderList(fi,MAXDET); if(fn) finderSel=(finderSel+1)%fn; } break;
@@ -1758,32 +2093,34 @@ static void moveSel(int d){ int idxs[MAXDET],n;
     case MODE_LIST:     logIdxs(n,idxs); if(n) listSel=(listSel+d+n)%n; break;
     case MODE_ITEM:   { int na=(curDet>=0&&isTrackable(dets[curDet]))?4:3; itemAct=(itemAct+d+na)%na; break; }
     case MODE_SSID:     if(ssidN) ssidSel=(ssidSel+d+ssidN)%ssidN; break;
+    case MODE_NETS:     if(netUiN) netSel=(netSel+d+netUiN)%netUiN; break;
+    case MODE_ABOUT:    aboutSel=(aboutSel+d+ABOUT_N)%ABOUT_N; break;
     case MODE_FINDER:   if(!finderLocked){ int fi[MAXDET],fn=finderList(fi,MAXDET); if(fn) finderSel=(finderSel+d+fn)%fn; } break;
     default: return;
   }
-  M5.Speaker.tone(1300,20); uiDirty=true;
+  beep(1300,20); uiDirty=true;
 }
 static void keyAct(uint8_t k){
-  if(mode==MODE_HELP){ mode=helpPrev; M5.Speaker.tone(900,40); uiDirty=true; return; }   // any key closes Help
+  if(mode==MODE_HELP){ mode=helpPrev; beep(900,40); uiDirty=true; return; }   // any key closes Help
   switch(k){
-    case KC_H: helpPrev=mode; mode=MODE_HELP; M5.Speaker.tone(1400,40); uiDirty=true; return;
-    case KC_Q: if(mode!=MODE_IDLE){ tvbgFiring=false; finderLocked=false; goHome(); M5.Speaker.tone(900,50); } return;
-    case KC_M: toggleMute(); return;
+    case KC_H: helpPrev=mode; mode=MODE_HELP; beep(1400,40); uiDirty=true; return;
+    case KC_Q: if(mode!=MODE_IDLE){ tvbgFiring=false; finderLocked=false; goHome(); beep(900,50); } return;
+    case KC_M: cycleSound(); return;
     case KC_A:
       if(mode==MODE_STATUS){ snoozeAll(); return; }                  // Status: baseline (Stick: side hold)
       if(alarmActive()){ ackAll(true); if(mode!=MODE_WARDRIVE) goHome(); toast("ACKED"); }   // Stick: double-tap; Wardrive keeps going
       return;
     case KC_ESC:
-      if(mode==MODE_IDLE){ mode=MODE_STATUS; statusSel=0; M5.Speaker.tone(1400,40); uiDirty=true; return; }
-      if(mode==MODE_LIST && logFilter>=0){ goHome(); M5.Speaker.tone(900,45); return; }   // tile list: back to Home
+      if(mode==MODE_IDLE){ mode=MODE_STATUS; statusSel=0; beep(1400,40); uiDirty=true; return; }
+      if(mode==MODE_LIST && logFilter>=0){ goHome(); beep(900,45); return; }   // tile list: back to Home
       actSideShort(); return;
   }
   if(mode==MODE_IDLE){
-    if(alarmActive()){ if(k==KC_ENTER){ M5.Speaker.tone(1300,35); openAttack(); } return; }
+    if(alarmActive()){ if(k==KC_ENTER){ beep(1300,35); openAttack(); } return; }
     int r=homeSel/2, c=homeSel%2;                                    // 2 x 3 tile grid
     if(k==KC_UP) r=(r+2)%3; else if(k==KC_DOWN) r=(r+1)%3; else if(k==KC_LEFT||k==KC_RIGHT) c^=1;
-    else if(k==KC_ENTER){ M5.Speaker.tone(1600,45); logFilter=ZCATS[homeSel]; mode=MODE_LIST; listSel=listTop=0; uiDirty=true; return; }
-    homeSel=r*2+c; M5.Speaker.tone(1300,20); uiDirty=true; return;
+    else if(k==KC_ENTER){ beep(1600,45); logFilter=ZCATS[homeSel]; mode=MODE_LIST; listSel=listTop=0; uiDirty=true; return; }
+    homeSel=r*2+c; beep(1300,20); uiDirty=true; return;
   }
   if(k==KC_UP||k==KC_LEFT){ moveSel(-1); return; }
   if(k==KC_DOWN||k==KC_RIGHT){
@@ -1830,17 +2167,22 @@ void setup(){
   M5.Speaker.setVolume(applyVol(80)); Serial.begin(115200);
   if(B->irTx>=0){ irTx=new IRsend(B->irTx); irTx->begin(); }   // TV-B-Gone IR blaster (pin set up, nothing sent)
   prefs.begin("locket",false); loadIgnore();   // NVS namespace kept as-is so saved ignore list / mute / volume survive the rename
-  muted = prefs.getBool("mute", false);   // remember mute across reboots
+  applyTheme(prefs.getInt("theme",0));   // before anything is drawn
+  setSound(prefs.getInt("sound", prefs.getBool("mute", false) ? 1 : 0)); if(soundMode<0||soundMode>2) setSound(0);   // an old saved Mute = BTN
   silentMode = prefs.getBool("silent", true);   // default ON: passive scans only
+  radiosAll = prefs.getBool("radios", false);   // default CYCLE: one radio at a time
   kbBegin();   // Cardputer keyboard (no-op elsewhere)
   clk::begin();
-  if(B->groveA>=0){ gps::begin(B->groveA,B->groveB); TOYS_N=6; }   // Grove GPS (listen only)
+  // StickS3: the Grove 5V comes from the PMIC's boost, off unless ext output is on. The GPS needs it.
+  if(B->groveA>=0 && !B->cardputer) M5.Power.setExtOutput(true);
+  if(B->groveA>=0) gps::begin(B->groveA,B->groveB);   // Grove GPS (listen only)
 #ifdef FUD_DEV_MUTE
-  muted = true;   // bench builds start muted during development (not saved). Remove the flag when done.
+  setSound(1);   // bench builds start muted during development (not saved). Remove the flag when done.
 #endif
   volIdx = prefs.getInt("vol", 2); if(volIdx<0||volIdx>=VOL_N) volIdx=2; M5.Speaker.setVolume(applyVol(80)); // remember volume
   brightIdx = prefs.getInt("bright", 0); if(brightIdx<0||brightIdx>=4) brightIdx=0;   // remember brightness
   userBright=BRIGHT_LEVELS[brightIdx]; M5.Display.setBrightness(userBright);
+  scrOffIdx = prefs.getInt("scroff", 0); if(scrOffIdx<0||scrOffIdx>=SCROFF_N) scrOffIdx=0;   // remember screen-off time
   shakeIdx = prefs.getInt("shake", 1); if(shakeIdx<0||shakeIdx>=SHAKE_N) shakeIdx=1;   // remember wake sensitivity
   alertMinConf = prefs.getInt("alf", 0); if(alertMinConf<0||alertMinConf>=AF_N) alertMinConf=0; // remember alert filter
   WiFi.mode(WIFI_STA); WiFi.disconnect(); esp_wifi_set_ps(WIFI_PS_MIN_MODEM); // modem sleep when idle
@@ -1856,14 +2198,15 @@ void setup(){
     rfspi.begin(RF_SCK,RF_MISO,RF_MOSI,-1);
     ccPresent=ccProbe(); nrfPresent=nrfProbe();
   }
-  sdlog::begin(); wd::begin(); setRowsBuild(); if(wd::avail) TOYS_N=7;   // before the scan task: the bus is still ours alone
+  sdlog::begin(); wd::begin(); bt::begin(); setRowsBuild(); statusRowsBuild(); toysRowsBuild();   // before the scan task: the bus is still ours alone
   Serial.printf("Board: %s  PSRAM %u KB  display %dx%d\n", B->name, (unsigned)(ESP.getPsramSize()/1024),
                 (int)M5.Display.width(), (int)M5.Display.height());
   Serial.printf("RF Pack: CC1101=%s nRF24=%s\n", ccPresent?"yes":"no", nrfPresent?"yes":"no");
   evtQ=xQueueCreate(96,sizeof(Evt));
-  radioMtx=xSemaphoreCreateMutex();
+  radioMtx=xSemaphoreCreateMutex(); spiMtx=xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(scanTask,"scan",8192,nullptr,1,nullptr,0);
-  lastDetection=millis(); lastWake=millis(); redraw();
+  if(ccPresent||nrfPresent) xTaskCreatePinnedToCore(spiTask,"spi",4096,nullptr,1,nullptr,0);   // Radios ALL only, idles otherwise
+  lastDetection=millis(); lastWake=millis(); wakeHold=idleHold(); redraw();
   playRiff(RIFF_BOOT,NELEM(RIFF_BOOT),185,3);   // Zuse: "Greetings Programs" x3 (louder)
   Serial.printf("FUD Firmware %s up. Find Unwelcome Devices.\n", FUD_VERSION);
   Serial.println("[telem] ready: state, shot, ver, help");
@@ -1872,13 +2215,15 @@ void loop(){
   M5.update();
   telem::poll();   // bench serial: state / shot / ver (read-only; fake under FUD_BENCH)
 #ifdef FUD_BENCH
-  telem::heapWatch();
+  telem::heapWatch(); telem::surveyTick();
 #endif
   serviceRiff();   // advance Zuse's current 8-bit phrase (non-blocking)
   bool btnEdge = M5.BtnA.wasPressed()||M5.BtnB.wasPressed()||M5.BtnA.wasReleased()||M5.BtnB.wasReleased();
   // (song stops via Settings toggle or when it finishes; navigation no longer kills it)
-  buttons(); keysPoll(); detectDoubleTap(); gps::poll();
+  buttons(); keysPoll(); detectDoubleTap(); gps::poll(); bt::tick();
   if(btnEdge && !screenLock) wake(holdForMode());   // button activity keeps the screen on (long in menus/waterfall)
+  if(!graceUntil && scanCycles) graceUntil=millis()+15000;   // first round done: 15 s more of grace
+  { static bool gpsSeen=false; if(gps::S.seen!=gpsSeen){ gpsSeen=gps::S.seen; statusRowsBuild(); uiDirty=true; } }   // a GPS answered: GPS, Wardrive appear
   Evt e; int drained=0; while(drained<32 && xQueueReceive(evtQ,&e,0)==pdTRUE){ ingest(e); drained++; }
   uint32_t now=millis();
   if(restoreVolAt && now>restoreVolAt){ M5.Speaker.setVolume(applyVol(80)); restoreVolAt=0; } // back to UI volume after an alarm
@@ -1905,36 +2250,41 @@ void loop(){
   if(mode==MODE_WATERFALL){
     if(alarmActive()){ mode=MODE_IDLE; uiDirty=true; }   // a serious threat pulls you out to the red alert
     else {
-      wake(INTERACT_TIMEOUT); lastWake=now;              // never sleep while watching
+      wake(interactHold()); lastWake=now;              // never sleep while watching
       static uint32_t lastWf=0;
-      if(now-lastWf>=25){ RadioLock L(0); if(L.ok){ lastWf=now; wfLate(); if(wfReady){ if(wfSource==0) nrfSweepWF(); else ccSweepWF(); wfRender(); } } } // fast; busy = skip a frame
+      if(now-lastWf>=25){ RadioLock L(0); SpiLock S(0); if(L.ok&&S.ok){ lastWf=now; wfLate(); if(wfReady){ if(wfSource==0) nrfSweepWF(); else ccSweepWF(); wfRender(); } } } // fast; busy = skip a frame
     }
   }
 
   // traffic graph: sample + scroll the rolling 2.4 GHz busyness line
   if(mode==MODE_TRAFFIC){
     if(alarmActive()){ mode=MODE_IDLE; uiDirty=true; }
-    else { wake(INTERACT_TIMEOUT); lastWake=now;
-      static uint32_t lastTr=0; if(now-lastTr>=150){ RadioLock L(0); if(L.ok){ lastTr=now; wfLate(); trafStep(); } } }
+    else { wake(interactHold()); lastWake=now;
+      static uint32_t lastTr=0; if(now-lastTr>=150){ RadioLock L(0); SpiLock S(0); if(L.ok&&S.ok){ lastTr=now; wfLate(); trafStep(); } } }
   }
   // TV-B-Gone: fire one code per tick so BACK stays responsive
   if(mode==MODE_TVBG){
-    wake(INTERACT_TIMEOUT); lastWake=now;
+    wake(interactHold()); lastWake=now;
     if(tvbgFiring && now-tvbgLast>=110){ tvbgLast=now;
       if(tvbgIdx<TVBG_N){ tvbgSend(TVBG_CODES[tvbgIdx]); tvbgIdx++; uiDirty=true; }
-      else { tvbgFiring=false; M5.Speaker.tone(1200,80); uiDirty=true; } }
+      else { tvbgFiring=false; beep(1200,80); uiDirty=true; } }
   }
   // Wardriving runs exactly while its screen is open past the warning (Esc, Q, lock-free exits stop it).
   if(wardriving()!=wd::on) wd::setOn(wardriving());
-  if(mode==MODE_WARDRIVE){ static uint32_t lastW=0; if(now-lastW>1000){ lastW=now; uiDirty=true; } }
+  if(mode==MODE_WARDRIVE){ static uint32_t lastW=0; if(now-lastW>(marqueeOn?80u:1000u)){ lastW=now; uiDirty=true; } }   // ~12 fps while a line scrolls
+  // Channels: count data frames too while it is open, redraw once a second, stay awake.
+  chanWatch=(mode==MODE_CHANS);
+  if(mode==MODE_CHANS){ wake(interactHold()); lastWake=now; static uint32_t lastC=0; if(now-lastC>1000){ lastC=now; uiDirty=true; } }
+  if(mode==MODE_NETS && netsPull()) uiDirty=true;   // a new scan landed
+  if(mode==MODE_ABOUT){ static uint32_t lastA=0; if(now-lastA>2000){ lastA=now; uiDirty=true; } }   // live battery, heap, uptime
   // GPS screen: refresh once a second and stay awake (you are walking with it).
-  if(mode==MODE_GPS){ wake(INTERACT_TIMEOUT); lastWake=now;
+  if(mode==MODE_GPS){ wake(interactHold()); lastWake=now;
     static uint32_t lastG=0; if(now-lastG>1000){ lastG=now; uiDirty=true; } }
   // finder: keep the screen awake. Locked -> scan task publishes RSSI + uiDirty.
   // Unlocked -> refresh the picklist from the cache every ~1.5 s.
   if(mode==MODE_FINDER){
     if(alarmActive()){ mode=MODE_IDLE; finderLocked=false; uiDirty=true; }
-    else { wake(INTERACT_TIMEOUT); lastWake=now;
+    else { wake(interactHold()); lastWake=now;
       if(!finderLocked){ static uint32_t lastFl=0; if(now-lastFl>1500){ lastFl=now; uiDirty=true; } } }
   }
 
@@ -1950,7 +2300,7 @@ void loop(){
   static uint32_t lastHk=0; if(now-lastHk>10000){ lastHk=now; housekeep(); }
 
   // active hostile: beep + flash every 15 s
-  if(alarmActive() && !muted && now-lastAlarmBeep>ALARM_BEEP_MS){ lastAlarmBeep=now; alarmSound(); wake(ALERT_PEEK); } // sound only when not muted; face persists via alarmActive
+  if(alarmActive() && !muted && now-lastAlarmBeep>ALARM_BEEP_MS){ lastAlarmBeep=now; alarmSound(); peek(); } // sound only when not muted; face persists via alarmActive
   // acked hostile still present: silent reminder every ~7 min
   if(!alarmActive() && ackedAttackPresent() && now-lastReshow>RESHOW_MS){ lastReshow=now; if(mode==MODE_IDLE){ dispFace="redface"; dispUntil=now+2000; uiDirty=true; } }
 

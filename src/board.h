@@ -1,7 +1,9 @@
 // Board profiles. One firmware, chosen at boot from M5Unified's board detection.
 // Nothing else in the firmware names a pin number for these parts.
 //
-//   StickS3 + Pingequa RF Pack S3: radios on their own pins (5/4/6).
+//   StickS3 + Pingequa RF Pack S3 / S3-RF924: radios and the RF924's SD slot share 5/4/6, SD CS 7
+//   (the older RF Pack S3 has no slot: same pins, the card just never answers). Grove GPS on
+//   G10 (RX) / G9, powered from the Grove 5V, which the StickS3 only has with ext output on.
 //   Cardputer ADV + Pingequa Hydra RF: radios share the SD bus (40/39/14), SD CS 12. The Hydra
 //   isolates whichever radio is not selected, so the rule is simply: never two CS lines low.
 //
@@ -27,7 +29,7 @@ struct Board {
   uint8_t rotPortrait, rotLandscape;
 };
 
-static const Board BOARD_STICKS3   = {"StickS3",      true,  false,  5,  4,  6,  2, 3, 8, 1, -1, 46, -1, -1, 0, 1};
+static const Board BOARD_STICKS3   = {"StickS3",      true,  false,  5,  4,  6,  2, 3, 8, 1,  7, 46, 10,  9, 0, 1};
 static const Board BOARD_CARDPUTER = {"CardputerADV", true,  true,  40, 39, 14, 13, 5, 6, 4, 12, 44,  1,  2, 0, 0};
 static const Board BOARD_UNKNOWN   = {"unknown",      false, false, -1, -1, -1, -1,-1,-1,-1, -1, -1, -1, -1, 0, 1};
 

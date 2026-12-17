@@ -1,4 +1,4 @@
-// GPS on the Grove port (Cardputer ADV). Listen only: nothing is ever written to the module.
+// GPS on the Grove port (Cardputer ADV, StickS3). Listen only: nothing is ever written to the module.
 // Finds it on its own: each Grove pin as RX at 115200, 9600 and 38400, 1.6 s per try, without
 // blocking the loop. Once NMEA with a good checksum arrives it stays put. If the data stops for
 // 15 s it starts looking again. Parses RMC (time, date, fix, position, speed) and GGA (quality,
@@ -12,6 +12,7 @@ namespace gps {
 struct State {
   bool enabled = false;       // board has a Grove UART to listen on
   bool found = false;         // NMEA seen on the current pin and rate
+  bool seen = false;          // a GPS has answered since boot (menus show GPS and Wardrive from then on)
   int8_t pin = -1; uint32_t baud = 0;
   uint32_t bytes = 0, good = 0, bad = 0, lastGood = 0, lastFixMs = 0;
   char status = '-';          // RMC: A = valid fix, V = no fix
@@ -81,7 +82,7 @@ static void poll() {
   }
   uint32_t now = millis();
   if (!S.found) {
-    if (S.good > candGood0) { S.found = true; Serial.printf("[gps] NMEA on Grove G%d @ %lu\n", S.pin, (unsigned long)S.baud); }
+    if (S.good > candGood0) { S.found = true; S.seen = true; Serial.printf("[gps] NMEA on Grove G%d @ %lu\n", S.pin, (unsigned long)S.baud); }
     else if (now - candT > 1600) { cand = (cand + 1) % 6; tryCand(); }
   } else if (now - S.lastGood > 15000) {
     S.found = false; Serial.println("[gps] data stopped, searching"); cand = (cand + 1) % 6; tryCand();

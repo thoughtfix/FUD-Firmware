@@ -39,6 +39,8 @@ using namespace facevec_data;
 static const int MAX_X = 64;      // crossings per scanline; the generator's shapes need far fewer
 static const int MAX_REFS = 32;   // shapes per face (the data uses at most 16)
 static const uint8_t I_CLEAR = 255, I_LINE = 254, I_NEAR = 253, I_FAR = 252;
+// Optional color remap for the face's own pixels (not bg), e.g. a single-color theme. From FUD-Boy.
+inline uint16_t (*remap)(uint16_t) = nullptr;
 
 // Pixel px is inside when its center px + 0.5 lies in [xa, xb).
 inline void fillIdx(uint8_t* line, int size, float xa, float xb, uint8_t idx) {
@@ -224,6 +226,7 @@ void drawFace(G& g, const Face& f, int x, int y, int size, int32_t bg, float ang
       if (idx != I_CLEAR || bg >= 0) {
         uint16_t c = idx == I_CLEAR ? (uint16_t)bg : idx == I_LINE ? SWEEP_LINE : idx == I_NEAR ? SWEEP_NEAR
                    : idx == I_FAR ? SWEEP_FAR : PALETTE[idx];
+        if (remap && idx != I_CLEAR) c = remap(c);
         g.fillRect(x + px, y + py, run, 1, c);
       }
       px += run;

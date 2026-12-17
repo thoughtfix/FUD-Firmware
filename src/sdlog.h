@@ -1,15 +1,16 @@
-// SD card detection log (boards with an SD slot: Cardputer ADV). The CSV layout and the
+// SD card detection log (boards with an SD slot: Cardputer ADV + Hydra, StickS3 + S3-RF924). The CSV layout and the
 // no-clock fallback follow FUD-Deck's sdlog and FUD-X3's Logger (thoughtfix, GPL-3.0).
 //
 // Every new detection becomes one CSV line:   timestamp,category,label,name,mac,rssi,conf
 // Clock set by GPS: a file per UTC day, /fud/20261120.csv, stamped "2026-11-20 21:03:12" (UTC).
 // No clock yet: one file per boot, /fud/boot0007.csv, stamped in seconds since boot ("+123s").
 //
-// The card shares the SPI bus with the Hydra radios, which only the scan task drives. So the
+// The card shares the SPI bus with the RF pack radios (Hydra or S3-RF924), which only the scan task drives. So the
 // UI side only queues lines (note), and the scan task writes them (service) between its own
 // radio phases, after BLE and before Wi-Fi: never during a radio's use, and never at the
 // Wi-Fi heap low point. The card is mounted only for each write and unmounted after: a mounted
 // FAT volume holds ~20 KB of buffers, too much to keep on a board without PSRAM.
+// FAT16/FAT32 only: this core is built without exFAT, so cards over 32 GB need reformatting.
 // No card or a failed write = no logging and no hang; it retries every 30 s.
 // Included from main.cpp after rfspi, Det, clk and prefs.
 #pragma once
@@ -36,6 +37,11 @@ static const char* volatile rmPrefix = nullptr;  // bench: with lsReq, delete /f
 
 static bool present() { return cardOk; }
 static int queued() { return (qHead - qTail + QN) % QN; }
+// service() would touch the card now. Radios ALL turns Wi-Fi off only when this is true.
+static bool pending() {
+  if (!avail || !on || (!queued() && !tailReq && !lsReq)) return false;
+  return cardOk || millis() - lastTry >= 30000;
+}
 
 // Card off the bus: CS high, then a couple of clocks so it lets go of MISO for the radios.
 static void release() {
@@ -71,7 +77,11 @@ static void begin() {
   if (!avail) return;
   on = prefs.getBool("sdlog", true);
   bootNo = prefs.getUShort("sdboot", 0) + 1; prefs.putUShort("sdboot", bootNo);
-  if (on && mount()) unmount();   // check the card now, so Settings can say NO CARD
+  // Check for a card once, at boot, whether logging is on or not. No card answering = no slot as far as FUD is concerned
+  // (an RF pack without one, a StickS3 with no pack, or an empty slot): SD Log, Bat Test and Wardrive stay hidden until
+  // the next reboot. A card put in later needs a reboot.
+  if (!mount()) { avail = false; Serial.println("[sdlog] no card at boot: SD features hidden until reboot"); return; }
+  unmount();
 }
 
 // UI side (ingest): queue one line for a new detection. Never touches the card.
@@ -87,6 +97,17 @@ static void note(const Det& d) {
   portENTER_CRITICAL(&mux);
   int nx = (qHead + 1) % QN;
   if (nx == qTail) dropped++;                    // full: drop rather than block
+  else { memcpy(ring[qHead], line, QW); qHead = nx; }
+  portEXIT_CRITICAL(&mux);
+}
+
+// Any task: queue one free-form line (the bench survey). Never touches the card.
+static void raw(const char* text) {
+  if (!avail || !on) return;
+  char line[QW]; snprintf(line, sizeof(line), "%s", text);
+  portENTER_CRITICAL(&mux);
+  int nx = (qHead + 1) % QN;
+  if (nx == qTail) dropped++;
   else { memcpy(ring[qHead], line, QW); qHead = nx; }
   portEXIT_CRITICAL(&mux);
 }
