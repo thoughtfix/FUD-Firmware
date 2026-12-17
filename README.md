@@ -9,7 +9,7 @@ point.)
 
 A wearable surveillance-awareness device. FUD Firmware runs on an M5Stack
 StickS3 (with a Pingequa RF Pack S3 or S3-RF924) or an M5Stack Cardputer ADV (with a
-Pingequa Hydra RF), and Zuse (its onboard mascot) watches the airwaves around you
+Pingequa Hydra RF, 424 or 924), and Zuse (its onboard mascot) watches the airwaves around you
 for cameras, trackers, and active wireless attacks. Wear it or clip it to a bag.
 Zuse is passive by design: no recording, no cloud, no social features. He will
 not replace your primary security devices, but he can give you a clue that it is
@@ -30,11 +30,36 @@ turns on the matching screen layout, controls, and features.
 | | M5Stack StickS3 | M5Stack Cardputer ADV |
 |---|---|---|
 | Screen | Portrait, two buttons | Landscape, keyboard |
-| RF board (optional) | Pingequa RF Pack S3, or S3-RF924 (adds an SD slot) | Pingequa Hydra RF |
+| RF board (optional) | Pingequa RF Pack S3, or S3-RF924 (adds an SD slot) | Pingequa Hydra RF (424 or 924) |
 | Sub-GHz waterfall | 433 MHz, plus 915 MHz (902 to 928) | 433 MHz, plus 915 MHz (902 to 928) |
 | GPS (optional) | Any NMEA GPS on the Grove port | Any NMEA GPS on the Grove port |
 | SD card | With the S3-RF924: detection log, and opt-in wardriving | Detection log, and opt-in wardriving |
 | IR (TV-B-Gone) | Built in | Built in |
+
+### What each combination can do
+
+FUD finds the RF board, the SD card and the GPS on its own at boot, and shows only
+the menus the hardware can use. Nothing to configure. Every combination below was
+tested on v0.69b.
+
+| Setup | WiFi + Bluetooth detection | Sub-GHz and 2.4 GHz radios | SD log | Wardriving (with a GPS) |
+|---|---|---|---|---|
+| StickS3 alone | yes | no | no | no (no card slot) |
+| StickS3 + RF Pack S3 | yes | yes | no | no (no card slot) |
+| StickS3 + S3-RF924 | yes | yes | yes | **yes** |
+| Cardputer ADV alone | yes | no | yes (built-in slot) | **yes** |
+| Cardputer ADV + Hydra RF 424 or 924 | yes | yes | yes (built-in slot) | **yes** |
+
+Add a GPS and every setup with an SD card wardrives: three of the five. Any NMEA
+GPS on the Grove port should work. Tested with the
+[M5Stack Unit GPS](https://docs.m5stack.com/en/unit/Unit_GPS). Status > GPS and
+Wardrive appear a few seconds after the GPS starts talking, even if it is plugged
+in while FUD runs. A GPS without an SD card still gets the GPS screen.
+
+Known issue: on the Cardputer ADV with the Hydra RF 424 (the 433 MHz version), the
+board's own electronics read close to the sub-GHz alert level, so you may see a
+SUB entry with nothing nearby. It is a log entry, not an alarm. A calibrated
+threshold is planned.
 
 The wearable 3D model for this was recently REMOVED from Printables, and is not 
 in this repo. The 
