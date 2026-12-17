@@ -368,6 +368,10 @@ Both stay on the card. Nothing is uploaded or sent anywhere. Use a FAT32 card
 format for larger cards. On the StickS3 the Grove GPS runs from the Stick's
 5V output, which FUD turns on at boot, so a GPS shortens the battery time.
 
+GPS and Wardrive appear in Status once a GPS answers on the Grove port, a few seconds after power on
+(FUD searches the pins and baud rates first). With no GPS plugged in they stay hidden. Waterfall needs
+an RF board and Traffic its 2.4 GHz radio, so without one they are not in Toys either.
+
 FUD checks for a card once at boot. With no card (or a pack without a slot), SD
 Log, Bat Test and Wardrive are hidden until the next reboot, so put the card in
 before powering on.

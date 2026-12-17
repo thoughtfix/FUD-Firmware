@@ -73,6 +73,10 @@ static void dumpState() {
   Serial.printf("[state] up=%lus heap=%u min=%u maxblk=%u reset=%d\n",
                 (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
                 (unsigned)ESP.getMaxAllocHeap(), (int)esp_reset_reason());
+  Serial.print("[state] menus status:"); for (int i = 0; i < STATUS_N; i++) Serial.printf(" %s,", STATUS_ITEMS[i]);
+  Serial.print(" toys:"); for (int i = 0; i < TOYS_N; i++) Serial.printf(" %s,", TOYS_ITEMS[i]);
+  Serial.print(" settings:"); for (int i = 0; i < SET_N; i++) Serial.printf(" %s,", SET_ITEMS[i]);
+  Serial.printf(" gps=%s\n", !gps::S.enabled ? "none" : gps::S.seen ? (gps::fixed() ? "fix" : "seen") : "searching");
   Serial.printf("[state] radios=%s cycles=%lu ignores=%d ssid_ignores=%d grace=%d\n", radiosAll ? "ALL" : "CYCLE", (unsigned long)scanCycles, ignoreN, ignSSIDN, inGrace() ? 1 : 0);
 #ifdef FUD_BENCH
   for (int i = g_dropN > 8 ? g_dropN - 8 : 0; i < g_dropN; i++) { const HeapDrop& d = g_drops[i % 8];

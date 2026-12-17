@@ -1028,9 +1028,16 @@ static void drawDetail(Det& d){
 static const char* STATUS_ALL[]={"Log","Networks","Wardrive","GPS","Toys","Settings","About"};
 static const int STATUS_MAX=7; static const char* STATUS_ITEMS[STATUS_MAX]; static int STATUS_N=0;
 static void statusRowsBuild(){ STATUS_N=0; for(const char* r:STATUS_ALL){
-  if(!strcmp(r,"Wardrive")&&!wd::avail) continue; if(!strcmp(r,"GPS")&&B->groveA<0) continue; STATUS_ITEMS[STATUS_N++]=r; } }
-static const char* TOYS_ITEMS[]={"Waterfall","SSID Scan","Traffic","TV-B-Gone","Finder","Channels"};
-static const int TOYS_N=6;
+  if(!strcmp(r,"Wardrive")&&(!wd::avail||!gps::S.seen)) continue; if(!strcmp(r,"GPS")&&!gps::S.seen) continue; STATUS_ITEMS[STATUS_N++]=r; }
+  if(statusSel>=STATUS_N) statusSel=0; }
+// GPS and Wardrive appear once a GPS has answered (a few seconds after boot while the pin and baud
+// search runs), not merely because the board has a Grove port. They stay until the next reboot.
+// Toys, built in setup(): the radio toys only with the radio they drive.
+static const char* TOYS_ALL[]={"Waterfall","SSID Scan","Traffic","TV-B-Gone","Finder","Channels"};
+static const int TOYS_MAX=6; static const char* TOYS_ITEMS[TOYS_MAX]; static int TOYS_N=0;
+static void toysRowsBuild(){ TOYS_N=0; for(const char* r:TOYS_ALL){
+  if(!strcmp(r,"Waterfall")&&!ccPresent&&!nrfPresent) continue; if(!strcmp(r,"Traffic")&&!nrfPresent) continue;
+  if(!strcmp(r,"TV-B-Gone")&&B->irTx<0) continue; TOYS_ITEMS[TOYS_N++]=r; } }
 // Settings rows, looked up by name. "SD Log" and "Bat Test" only when a card answered at boot (built in setup).
 static const char* SET_ALL[]={"Brightness","Screen off","Theme","Shake","Sound","Volume","Alert Filt","Silent","Radios","SD Log","Bat Test","Clear ign","Clear Cache","End of Line"};
 static const int SET_MAX=16; static const char* SET_ITEMS[SET_MAX]; static int SET_N=0;
@@ -2191,7 +2198,7 @@ void setup(){
     rfspi.begin(RF_SCK,RF_MISO,RF_MOSI,-1);
     ccPresent=ccProbe(); nrfPresent=nrfProbe();
   }
-  sdlog::begin(); wd::begin(); bt::begin(); setRowsBuild(); statusRowsBuild();   // before the scan task: the bus is still ours alone
+  sdlog::begin(); wd::begin(); bt::begin(); setRowsBuild(); statusRowsBuild(); toysRowsBuild();   // before the scan task: the bus is still ours alone
   Serial.printf("Board: %s  PSRAM %u KB  display %dx%d\n", B->name, (unsigned)(ESP.getPsramSize()/1024),
                 (int)M5.Display.width(), (int)M5.Display.height());
   Serial.printf("RF Pack: CC1101=%s nRF24=%s\n", ccPresent?"yes":"no", nrfPresent?"yes":"no");
@@ -2216,6 +2223,7 @@ void loop(){
   buttons(); keysPoll(); detectDoubleTap(); gps::poll(); bt::tick();
   if(btnEdge && !screenLock) wake(holdForMode());   // button activity keeps the screen on (long in menus/waterfall)
   if(!graceUntil && scanCycles) graceUntil=millis()+15000;   // first round done: 15 s more of grace
+  { static bool gpsSeen=false; if(gps::S.seen!=gpsSeen){ gpsSeen=gps::S.seen; statusRowsBuild(); uiDirty=true; } }   // a GPS answered: GPS, Wardrive appear
   Evt e; int drained=0; while(drained<32 && xQueueReceive(evtQ,&e,0)==pdTRUE){ ingest(e); drained++; }
   uint32_t now=millis();
   if(restoreVolAt && now>restoreVolAt){ M5.Speaker.setVolume(applyVol(80)); restoreVolAt=0; } // back to UI volume after an alarm
