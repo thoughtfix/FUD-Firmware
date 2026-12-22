@@ -4,7 +4,7 @@ Where FUD is going. This is a plan, not a promise, and it will move around.
 For the detailed catalog of smaller ideas, see
 [POTENTIAL_IMPROVEMENTS.md](POTENTIAL_IMPROVEMENTS.md).
 
-## Status: v0.69b, public beta
+## Status: v0.70b, public beta
 
 FUD works. It scans, classifies, grades confidence, alerts, and the toys run.
 It has been written and bench-tested enough that it looks right and behaves on
@@ -51,6 +51,16 @@ them. The idea generalizes to other hardware over time.
   and heat for coverage. Off by default, behind a clear warning. This is the
   opposite of the normal canary duty cycle and is meant for a deliberate sweep,
   not all-day wear.
+
+- **The PC link in every FUD build.** Programs written for the link work with any
+  FUD device, so each build should offer it. FUD-Boy (ESP32-C5) is next: it would
+  let any computer with an ESP32-C5 board use FUD-Boy's detection, with no RF board
+  needed. What a build needs is in [docs/pc-link.md](docs/pc-link.md), "The link in
+  other FUD builds". For FUD-Boy that means: its own board name in `H`, abilities
+  `wifi+wifi5+ble+screen` (and `gps` if one answers), no `J`, `G` or `W` lines and
+  `E` for `link wf`, deauth counts across 5 GHz channels in `F`, the `link`
+  commands routed from its serial input, and a non-blocking write on its USB
+  serial so a computer that stops reading never holds up a scan.
 
 ## Backlog
 
