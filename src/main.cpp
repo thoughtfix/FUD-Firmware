@@ -26,7 +26,7 @@ static const Board* B=&BOARD_STICKS3;
 // nullptr on a board without a known IR pin: TV-B-Gone then sends nothing.
 IRsend* irTx=nullptr;
 
-#define FUD_VERSION "v0.69b"
+#define FUD_VERSION "v0.70b"
 #include "facevec.h"   // vector Zuse, backported from FUD-Deck (thoughtfix, GPL-3.0)
 
 // Colors come from the theme (Settings > Theme). AMBER is the foreground whatever its hue, BG the
@@ -105,7 +105,7 @@ int setWarn=0;   // Settings warning screen up: 1 = Silent OFF?
 static int wifiScan(){ return silentMode ? WiFi.scanNetworks(false,true,true,120)   // passive: beacons only
                                          : WiFi.scanNetworks(false,true); }        // active: probe requests
 
-struct Evt { uint8_t key[6]; Cat cat; char label[16]; char name[32]; int8_t rssi; bool ssid; bool active; char conf; };
+struct Evt { uint8_t key[6]; Cat cat; char label[16]; char name[32]; int8_t rssi; bool ssid; bool active; char conf; char src; };   // src: B Bluetooth, W Wi-Fi, R the RF board
 QueueHandle_t evtQ;
 
 enum Mode { MODE_IDLE, MODE_STATUS, MODE_ZOOM, MODE_LIST, MODE_ITEM, MODE_ATTACK, MODE_WATERFALL, MODE_SETTINGS,
@@ -120,7 +120,10 @@ Mode mode=MODE_IDLE;
 // Wardriving is on exactly while its screen (or Help over it) is open, past the warning.
 static bool wardriving(){ return (mode==MODE_WARDRIVE || (mode==MODE_HELP && helpPrev==MODE_WARDRIVE)) && !wdAsk; }
 // Radio toys run from the UI loop and use the radios directly (Wi-Fi scan, CC1101/nRF24 on SPI).
-static bool toyMode(){ return mode==MODE_WATERFALL||mode==MODE_SSID||mode==MODE_TRAFFIC; }
+// A waterfall streamed to a computer (pclink.h) takes the radios the same way.
+static volatile bool pcWf=false;
+namespace pclink { static void send(const char* fmt,...) __attribute__((format(printf,1,2))); }   // no-op unless linked
+static bool toyMode(){ return pcWf||mode==MODE_WATERFALL||mode==MODE_SSID||mode==MODE_TRAFFIC; }
 // One owner at a time for Wi-Fi scanning and the SPI bus (radios + SD). Two Wi-Fi scans at once
 // double-free the scan list (crashed the Stick: SSID Scan opened mid Wi-Fi phase). The scan
 // task takes it per phase and rechecks toyMode() inside; the UI only tries (never blocks) and
@@ -411,8 +414,8 @@ static void alarmSound(){ playRiff(RIFF_ATTACK, NELEM(RIFF_ATTACK), 168); } // Z
 static void ackAll(bool sound){ bool any=false; for(auto&d:dets) if(d.used&&d.alarm){ d.acked=true; d.alarm=false; any=true; } if(any){ if(sound) beep(1200,60); uiDirty=true; } }
 
 // ================= scan task =================
-static void enq(const uint8_t key[6],Cat c,const char* label,const char* name,int8_t rssi,bool ssid=false,bool active=false,char conf='M'){
-  Evt e; memcpy(e.key,key,6); e.cat=c; e.rssi=rssi; e.ssid=ssid; e.active=active; e.conf=conf;
+static void enq(const uint8_t key[6],Cat c,const char* label,const char* name,int8_t rssi,bool ssid=false,bool active=false,char conf='M',char src='W'){
+  Evt e; memcpy(e.key,key,6); e.cat=c; e.rssi=rssi; e.ssid=ssid; e.active=active; e.conf=conf; e.src=src;
   strncpy(e.label,label,sizeof(e.label)-1); e.label[sizeof(e.label)-1]=0;
   strncpy(e.name,name?name:"",sizeof(e.name)-1); e.name[sizeof(e.name)-1]=0;
   xQueueSend(evtQ,&e,0);
@@ -478,7 +481,7 @@ static void wdBle(const NimBLEAdvertisedDevice* dev){
 static void classifyBle(const NimBLEAdvertisedDevice* dev){
   BleHit h; if(!bleMatch(dev,h)) return;
   uint8_t key[6]; memcpy(key,dev->getAddress().getBase()->val,6);
-  enq(key,h.cat,h.label,dev->getName().c_str(),dev->getRSSI(),false,h.active,h.conf);
+  enq(key,h.cat,h.label,dev->getName().c_str(),dev->getRSSI(),false,h.active,h.conf,'B');
 }
 // Same matching as classifyBle, but returns the category/label instead of logging. Used by the
 // Finder to lock onto a huntable device live.
@@ -652,6 +655,8 @@ static void deauthEnd(){
   uint32_t nd=g_deauth;
   Serial.printf("[deauth-scan] deauth=%u disassoc=%u bcast=%u reason=%u ch=%u src=%02X:%02X:%02X:%02X:%02X:%02X\n",
     (unsigned)nd,(unsigned)g_disassoc,(unsigned)g_bcast,(unsigned)g_reason,(unsigned)g_deauthCh,src[0],src[1],src[2],src[3],src[4],src[5]);
+  pclink::send("F,%u,%u,%u,%u,%u,%02x%02x%02x%02x%02x%02x,%d",(unsigned)g_deauthCh,(unsigned)nd,(unsigned)g_disassoc,(unsigned)g_bcast,
+    (unsigned)g_reason,src[0],src[1],src[2],src[3],src[4],src[5],nd?(int)g_deauthRssi:0);
   deauthJudge(nd,g_deauthCh,g_reason,g_bcast,src,g_deauthRssi);
 }
 // One window's deauths against the last minute: log, quiet entry, or alarm. Bench "fake deauth" calls it too.
@@ -725,11 +730,12 @@ static void ccScanSubGhz(){
   ccStrobe(0x36);                                             // SIDLE
   rfspi.endTransaction();
   Serial.printf("[subghz] peak=%d floor=%d strong=%d (thr %d)\n",peak,floor,strong,SUBGHZ_PEAK); // tuning diag
+  if(peak>-200) pclink::send("G,%d,%d,%d",peak,floor,strong);
   if(peak>-200){ svSubPeak=peak; svSubFloor=floor; }
   if(strong>=3){                                              // a few strong samples = real close transmitter
     static const uint8_t skey[6]={0x43,0x33,0x00,0x00,0x00,0x00}; // "433"
     char nm[32]; snprintf(nm,sizeof(nm),"433MHz %ddBm",peak);
-    enq(skey,CAT_SUBGHZ,"subghz",nm,(int8_t)peak,false,false,'M');
+    enq(skey,CAT_SUBGHZ,"subghz",nm,(int8_t)peak,false,false,'M','R');
   }
 }
 
@@ -757,10 +763,11 @@ static void nrfScan24(){
   // A jammer lights most channels on every sweep, so it takes two hot sweeps in a row.
   static int hotRun=0; hotRun=(hot>=40)?hotRun+1:0; svNrfHot=hot;
   Serial.printf("[nrf24] hot=%d/126 run=%d (thr 40 x2)\n",hot,hotRun); // tuning diag, like [subghz]
+  pclink::send("J,%d,126",hot);
   if(hotRun>=2){                                              // broadband, sustained = likely jammer
     static const uint8_t jkey[6]={0x32,0x34,0x00,0x00,0x00,0x00}; // "24"
     char nm[32]; snprintf(nm,sizeof(nm),"2.4G %d ch hot",hot);
-    enq(jkey,CAT_ATTACK,"2.4 jam",nm,-40,false,true,'M');         // active attack
+    enq(jkey,CAT_ATTACK,"2.4 jam",nm,-40,false,true,'M','R');         // active attack
   }
 }
 
@@ -824,6 +831,8 @@ static int nrfBusy(){
   nrfWrite(0x00,0x09);
   rfspi.endTransaction(); return hot;
 }
+
+#include "pclink.h"   // a computer on USB follows along, once it asks
 
 // ---- Radios ALL (FUD-Boy's full power mode, from FUD-Deck's cycleConcurrent) ----
 // Bluetooth and Wi-Fi at once through the ESP32's radio coexistence. The BLE scan runs nonstop,
@@ -996,6 +1005,7 @@ static void drawIdle(){
     g.setTextSize(2); g.drawString("SCAN",6,140);
     { char rc[2]={(char)activeRadio,0}; g.drawString(rc,84,140); }
     if(bt::on) g.drawString("BT",102,140);   // battery test logging
+    else if(pclink::on && silentMode) g.drawString("PC",102,140);   // linked to a computer
     if(!silentMode){ g.setTextColor(LK_RED,bg); g.drawString("TX",104,140); g.setTextColor(fg,bg); }   // Silent is OFF
     battGlyph(g,6,167,bat,chg);
     g.setTextSize(1); g.setTextColor((bat>=0&&bat<15&&!chg)?LK_RED:fg,bg);
@@ -1297,7 +1307,7 @@ template<class G> static void headerL(G& g,const char* title,uint16_t tc=AMBER){
   g.fillRect(0,0,240,HDR_L,BG);
   g.setTextSize(1); g.setFont(&fonts::FreeSansBold9pt7b); g.setTextColor(tc,BG); g.setTextDatum(middle_left);
   battGlyph(g,216,3,M5.Power.getBatteryLevel(),M5.Power.isCharging());
-  char r[28]; snprintf(r,sizeof(r),"%s%s%s%s%s%c",screenLock?"LOCK  ":"",silentMode?"":"TX  ",wd::on?"WD  ":"",bt::on?"BT  ":"",muted?"MUTE  ":"",(char)activeRadio);   // TX = Silent OFF, WD = wardriving, BT = battery test
+  char r[32]; snprintf(r,sizeof(r),"%s%s%s%s%s%s%c",pclink::on?"PC  ":"",screenLock?"LOCK  ":"",silentMode?"":"TX  ",wd::on?"WD  ":"",bt::on?"BT  ":"",muted?"MUTE  ":"",(char)activeRadio);   // TX = Silent OFF, WD = wardriving, BT = battery test
   // Title: if it would run into the markers, drop its tail after a double space ("STATUS  v0.69b").
   g.setFont(&fonts::Font2); int room=210-g.textWidth(r)-8; g.setFont(&fonts::FreeSansBold9pt7b);
   char t[32]; snprintf(t,sizeof(t),"%s",title);
@@ -2224,7 +2234,8 @@ void loop(){
   if(btnEdge && !screenLock) wake(holdForMode());   // button activity keeps the screen on (long in menus/waterfall)
   if(!graceUntil && scanCycles) graceUntil=millis()+15000;   // first round done: 15 s more of grace
   { static bool gpsSeen=false; if(gps::S.seen!=gpsSeen){ gpsSeen=gps::S.seen; statusRowsBuild(); uiDirty=true; } }   // a GPS answered: GPS, Wardrive appear
-  Evt e; int drained=0; while(drained<32 && xQueueReceive(evtQ,&e,0)==pdTRUE){ ingest(e); drained++; }
+  Evt e; int drained=0; while(drained<32 && xQueueReceive(evtQ,&e,0)==pdTRUE){ ingest(e); pclink::det(e); drained++; }
+  pclink::tick();
   uint32_t now=millis();
   if(restoreVolAt && now>restoreVolAt){ M5.Speaker.setVolume(applyVol(80)); restoreVolAt=0; } // back to UI volume after an alarm
 
@@ -2252,7 +2263,7 @@ void loop(){
     else {
       wake(interactHold()); lastWake=now;              // never sleep while watching
       static uint32_t lastWf=0;
-      if(now-lastWf>=25){ RadioLock L(0); SpiLock S(0); if(L.ok&&S.ok){ lastWf=now; wfLate(); if(wfReady){ if(wfSource==0) nrfSweepWF(); else ccSweepWF(); wfRender(); } } } // fast; busy = skip a frame
+      if(now-lastWf>=25){ RadioLock L(0); SpiLock S(0); if(L.ok&&S.ok){ lastWf=now; wfLate(); if(wfReady){ if(wfSource==0) nrfSweepWF(); else ccSweepWF(); pclink::row(); wfRender(); } } } // fast; busy = skip a frame
     }
   }
 

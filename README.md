@@ -444,6 +444,22 @@ before powering on.
   works out the drain per state from the voltage instead. It reads the file
   off the card, or over USB with `--port`.
 
+## PC link
+
+Plug FUD into a computer, and a program there can follow along: detections, raw readings and live waterfalls. It
+can also ask what the board is and what it can do (RF board radios, SD card, GPS, IR, keyboard), so one program
+can serve every FUD setup and offer only what is there. It works on the StickS3 and the Cardputer ADV. FUD keeps
+watching and alarming by itself meanwhile, and charging from a computer changes nothing: the link is off until a
+program asks for it, and it ends by itself when the program does. Like the rest of FUD, it only listens.
+
+```
+pip install pyserial
+python examples/pc-link/fudlink.py          # detections as they come
+python examples/pc-link/fudlink.py --find   # every FUD on USB, and what each can do
+```
+
+PC shows on the home screen while linked. To build on it, see [docs/pc-link.md](docs/pc-link.md).
+
 ## Build and flash
 
 FUD is a PlatformIO project. With the StickS3 or Cardputer ADV connected over

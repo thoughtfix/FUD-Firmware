@@ -138,6 +138,7 @@ static void help() {
   Serial.println("[telem] shot   - screen as RGB332 rows (best-effort)");
   Serial.println("[telem] ver    - firmware version");
   Serial.println("[telem] sdtail [w] [n] - last n lines of the SD log (w = wardrive file), printed by the scan task");
+  Serial.println("[telem] link on - follow along from a computer, see docs/pc-link.md");
   Serial.println("[telem] bat    - battery, USB and battery-test status");
 #ifdef FUD_BENCH
   Serial.println("[telem] fake <tracker|camera|drone|subghz|hackdev|attack|jam> [key] - inject a test detection");
@@ -171,7 +172,7 @@ static void fakeInject(const String& a) {
     snprintf(e.label, sizeof(e.label), "%s", f.label);
     snprintf(e.name, sizeof(e.name), "%s", f.name);
     e.rssi = -40 - (kb % 40);
-    e.ssid = false; e.active = f.active; e.conf = f.conf;
+    e.ssid = false; e.active = f.active; e.conf = f.conf; e.src = 'R';
     if (evtQ) xQueueSend(evtQ, &e, 0);
     Serial.printf("[telem] fake %s key %02X\n", f.n, kb);
     return;
@@ -213,6 +214,7 @@ static void poll() {
       M5.Power.getVBUSVoltage() > bt::USB_MV, (int)M5.Power.isCharging(), (int)M5.Power.getExtOutput(),
       bt::on ? "on" : "off", (unsigned long)bt::rows, bt::queued(), (unsigned long)bt::dropped, (unsigned long)bt::elapsedS());
   else if (c == "ver" || c == "version") Serial.printf("[ver] FUD Firmware %s\n", FUD_VERSION);
+  else if (c == "link") { arg.trim(); pclink::command(arg); }
   else if (c == "help" || c == "?") help();
 #ifdef FUD_BENCH
   else if (c == "survey") {   // survey = one line now; survey on|off = every 20 s, to serial and the SD log

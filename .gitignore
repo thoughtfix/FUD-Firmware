@@ -4,3 +4,4 @@ src/generated/
 
 # Local only: work logs, plans, notes and prompts
 work-notes/
+__pycache__/
