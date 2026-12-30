@@ -1,7 +1,7 @@
 // Cardputer ADV + Pingequa Scout Cap (ESP32-C5 + AT6668 GNSS) bring-up probe.
 // Nothing is flashed or saved on the cap. G4 is never touched: the cap wants it left as an input.
-//   1. Listen on G15 for the cap's GNSS (115200). A Hydra RF has a radio chip select there and
-//      can not produce NMEA, so NMEA on G15 is proof of a Scout Cap.
+//   1. Listen on G15 for the cap's GNSS (115200; the wiki says G13, where a Hydra RF has a
+//      radio chip select). NMEA there means a cap with a GPS; the C5 answering means a Scout Cap.
 //   2. Only then talk to the C5: UART on G5 (to the cap) and G6 (from it), 115200.
 // Serial: pins, edges, c5 (open the link without waiting for NMEA), ext 0|1, gps (echo NMEA 5 s), send <line> (to the C5), baud <n>, raw 0|1, report, sniff <ch> (8 s, frames sent by the cap itself).
 #ifdef FUD_HWTEST_SCOUT
