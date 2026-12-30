@@ -4,7 +4,7 @@ Where FUD is going. This is a plan, not a promise, and it will move around.
 For the detailed catalog of smaller ideas, see
 [POTENTIAL_IMPROVEMENTS.md](POTENTIAL_IMPROVEMENTS.md).
 
-## Status: v0.70b, public beta
+## Status: v0.71b, public beta
 
 FUD works. It scans, classifies, grades confidence, alerts, and the toys run.
 It has been written and bench-tested enough that it looks right and behaves on
