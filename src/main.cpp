@@ -26,7 +26,7 @@ static const Board* B=&BOARD_STICKS3;
 // nullptr on a board without a known IR pin: TV-B-Gone then sends nothing.
 IRsend* irTx=nullptr;
 
-#define FUD_VERSION "v0.70b"
+#define FUD_VERSION "v0.71b"
 #include "facevec.h"   // vector Zuse, backported from FUD-Deck (thoughtfix, GPL-3.0)
 
 // Colors come from the theme (Settings > Theme). AMBER is the foreground whatever its hue, BG the
@@ -472,11 +472,11 @@ static bool bleMatch(const NimBLEAdvertisedDevice* dev, BleHit& h){
   }
   return false;
 }
-namespace wd { static void captureBle(const uint8_t* mac,const char* name,int8_t rssi,int mfgr); }
+namespace wd { static void captureBle(const uint8_t* mac,const char* name,int8_t rssi,int mfgr,uint32_t heard); }
 // Wardrive: every advertiser, matched or not (name and manufacturer ID when present).
-static void wdBle(const NimBLEAdvertisedDevice* dev){
+static void wdBle(const NimBLEAdvertisedDevice* dev,uint32_t heard){
   std::string m=dev->getManufacturerData(); int mf=m.size()>=2?((uint8_t)m[0]|((uint8_t)m[1]<<8)):-1;
-  wd::captureBle(dev->getAddress().getBase()->val,dev->getName().c_str(),dev->getRSSI(),mf);
+  wd::captureBle(dev->getAddress().getBase()->val,dev->getName().c_str(),dev->getRSSI(),mf,heard);
 }
 static void classifyBle(const NimBLEAdvertisedDevice* dev){
   BleHit h; if(!bleMatch(dev,h)) return;
@@ -512,7 +512,7 @@ static void placeUpdate(int n){
   if(++placeLow<2) return;                                 // need two scans running to confirm
   placeLow=0; memcpy(placeRef,cur,cn*sizeof(uint32_t)); placeRefN=cn; placeNow++; placeKnown=true;
 }
-namespace wd { static void capture(const wifi_ap_record_t* r); }   // wardrive.h, included after rfspi
+namespace wd { static void capture(const wifi_ap_record_t* r,uint32_t t0,uint32_t dur); }   // wardrive.h, included after rfspi
 // ---- Networks (Status > Networks, from FUD-Boy): the background Wi-Fi scan's results, strongest
 // first. Costs no radio time, it is the scan Zuse runs anyway. Written by the scan task (publish),
 // copied by the UI (netsPull). Open, WEP and the first WPA count as weak and show in red.
@@ -532,9 +532,16 @@ static void netsPublish(int n){
   for(int a=1;a<k;a++){ NetRow v=tmp[a]; int b=a-1; while(b>=0&&tmp[b].rssi<v.rssi){ tmp[b+1]=tmp[b]; b--; } tmp[b+1]=v; }
   portENTER_CRITICAL(&netMux); memcpy(netPub,tmp,sizeof(NetRow)*k); netPubN=k; netSeq++; portEXIT_CRITICAL(&netMux);
 }
+// One named network against the known names and makers. Any task (the Scout Cap's networks come here too).
+static void netMatch(const uint8_t key[6],const char* ss,int8_t rssi){
+  if(!strncasecmp(ss,"pwned",5)){ enq(key,CAT_HACKDEV,"pwned",ss,rssi,true,true,'H'); return; }   // ESP deauther control AP (forks vary the suffix)
+  if(!strcasecmp(ss,"Flock")){ enq(key,CAT_CAMERA,"Flock",ss,rssi,true,false,'M'); return; }
+  for(int k=0;k<SSID_SIGS_N;k++) if(!strncasecmp(ss,SSID_SIGS[k].prefix,strlen(SSID_SIGS[k].prefix))){ enq(key,SSID_SIGS[k].cat,SSID_SIGS[k].label,ss,rssi,true,SSID_SIGS[k].active,'M'); return; }
+  for(int k=0;k<OUI_SIGS_N;k++) if(!memcmp(key,OUI_SIGS[k].oui,3)){ enq(key,OUI_SIGS[k].cat,OUI_SIGS[k].label,ss,rssi,false,false,OUI_SIGS[k].conf); return; }   // OUI (ignore by MAC)
+}
 static void scanWifiOnce(){
-  int n=wifiScan();
-  for(int i=0;i<n;i++){ wd::capture((const wifi_ap_record_t*)WiFi.getScanInfoByIndex(i));   // wardriving (ON only): every network, before any filter
+  uint32_t t0=millis(); int n=wifiScan(); uint32_t dur=millis()-t0;
+  for(int i=0;i<n;i++){ wd::capture((const wifi_ap_record_t*)WiFi.getScanInfoByIndex(i),t0,dur);   // wardriving (ON only): every network, before any filter
     String ss=WiFi.SSID(i); if(ss.length()==0||isIgnoredSSID(ss.c_str())) continue;  // SSID whitelist
     uint8_t* b=WiFi.BSSID(i); uint8_t key[6]; if(!b)continue; memcpy(key,b,6);
     // Classic evil twin: same SSID advertised both OPEN and secured (a clone
@@ -543,11 +550,7 @@ static void scanWifiOnce(){
     bool iOpen=WiFi.encryptionType(i)==WIFI_AUTH_OPEN, twin=false;
     for(int j=0;j<n;j++){ if(j!=i&&WiFi.SSID(j)==ss&&(WiFi.encryptionType(j)==WIFI_AUTH_OPEN)!=iOpen){twin=true;break;} }
     if(twin){ uint8_t tk[6]; ssidKey(ss.c_str(),tk); enq(tk,CAT_ATTACK,"evil twin",ss.c_str(),WiFi.RSSI(i),true,false,'M'); continue; } // one entry per SSID
-    if(!strncasecmp(ss.c_str(),"pwned",5)){ enq(key,CAT_HACKDEV,"pwned",ss.c_str(),WiFi.RSSI(i),true,true,'H'); continue; }   // ESP deauther control AP (forks vary the suffix)
-    if(!strcasecmp(ss.c_str(),"Flock")){ enq(key,CAT_CAMERA,"Flock",ss.c_str(),WiFi.RSSI(i),true,false,'M'); continue; }
-    bool matched=false;
-    for(int k=0;k<SSID_SIGS_N;k++){ if(!strncasecmp(ss.c_str(),SSID_SIGS[k].prefix,strlen(SSID_SIGS[k].prefix))){ enq(key,SSID_SIGS[k].cat,SSID_SIGS[k].label,ss.c_str(),WiFi.RSSI(i),true,SSID_SIGS[k].active,'M'); matched=true; break; } }
-    if(!matched) for(int k=0;k<OUI_SIGS_N;k++){ if(!memcmp(key,OUI_SIGS[k].oui,3)){ enq(key,OUI_SIGS[k].cat,OUI_SIGS[k].label,ss.c_str(),WiFi.RSSI(i),false,false,OUI_SIGS[k].conf); break; } } // OUI (ignore by MAC)
+    netMatch(key,ss.c_str(),WiFi.RSSI(i));
   }
   placeUpdate(n);   // update the Wi-Fi place fingerprint from this same scan (following needs a move)
   netsPublish(n);   // the Networks screen
@@ -691,6 +694,7 @@ static int CC_CS=2, NRF_CSN=8, NRF_CE=1;
 SPIClass rfspi(FSPI);
 #include "sdlog.h"   // SD detection log (shares this bus; written from the scan task)
 #include "wardrive.h"   // opt-in WiGLE CSV of scanned networks (SD + GPS boards)
+#include "scout.h"      // Pingequa Scout Cap: 5 GHz networks for wardriving, and keeping the cap silent
 #include "battest.h"    // Settings > Bat Test: battery drain log to SD (SD boards)
 static inline void csHi(int p){ digitalWrite(p,HIGH); }
 static inline void csLo(int p){ digitalWrite(p,LOW); }
@@ -742,8 +746,7 @@ static void ccScanSubGhz(){
 // ---- nRF24 ----
 static uint8_t nrfRead(uint8_t r){ csLo(NRF_CSN); rfspi.transfer(0x00|(r&0x1F)); uint8_t v=rfspi.transfer(0xFF); csHi(NRF_CSN); return v; }
 static void nrfWrite(uint8_t r,uint8_t v){ csLo(NRF_CSN); rfspi.transfer(0x20|(r&0x1F)); rfspi.transfer(v); csHi(NRF_CSN); }
-static bool nrfProbe(){
-  digitalWrite(NRF_CE,LOW);
+static bool nrfProbe(){   // registers only: CE is not needed, and on the Cardputer it is not an output yet
   rfspi.beginTransaction(SPISettings(1000000,MSBFIRST,SPI_MODE0));
   nrfWrite(0x05,0x4C); uint8_t rb=nrfRead(0x05);
   rfspi.endTransaction();
@@ -843,6 +846,10 @@ static int nrfBusy(){
 class AllScanCb: public NimBLEScanCallbacks { void onResult(const NimBLEAdvertisedDevice* d) override {
   allBleN++; if(d->getRSSI()>allBleBest) allBleBest=d->getRSSI(); classifyBle(d); } };
 static AllScanCb allScanCb;
+// Wardrive: each advert is matched and saved as it comes, so it gets the position of that moment,
+// and a street full of devices needs no list in memory.
+class WdScanCb: public NimBLEScanCallbacks { void onResult(const NimBLEAdvertisedDevice* d) override { classifyBle(d); wdBle(d,millis()); } };
+static WdScanCb wdScanCb;
 static bool allKeep(){ return radiosAll && !toyMode() && !wd::on && !(mode==MODE_FINDER&&finderLocked); }
 static void wifiUp(){ WiFi.mode(WIFI_STA); WiFi.disconnect(); esp_wifi_set_ps(WIFI_PS_MIN_MODEM); }   // modem sleep: coexistence needs it
 static void scanAllRun(NimBLEScan* s){
@@ -886,7 +893,7 @@ static void scanTask(void*){
   // by the service UUIDs in their advertisements; names that only arrive in scan responses are
   // not seen. Duty ~50% (window 80 of interval 160).
   NimBLEScan* s=NimBLEDevice::getScan(); s->setActiveScan(false); s->setInterval(160); s->setWindow(80);
-  bool bleUp=true; uint32_t wdCycle=0;
+  bool bleUp=true; uint32_t wdCycle=0, wdSkip=0;
   for(;;){
     // Pause background scanning while a radio-toy owns the radios/screen. Without PSRAM, the
     // idle Bluetooth stack's 63 KB goes back too during Waterfall and Traffic (SPI radios only).
@@ -897,14 +904,19 @@ static void scanTask(void*){
     // Wardrive: short Bluetooth and Wi-Fi scans back to back, every device logged with its GPS
     // position, the card written between them. No sub-GHz or nRF24 (nothing to map), and the
     // deauth / Remote ID / Pwnagotchi listen runs short, every fourth round. ~4.5 s a round.
+    // Wi-Fi is off during the Bluetooth part, so Bluetooth listens the whole time, not half.
+    // A Scout Cap sweeping both bands does most of the Wi-Fi: ours then joins every third round,
+    // when there is memory for it (our Wi-Fi takes ~45 KB).
     if(wd::on){
       { RadioLock L(portMAX_DELAY); if(!wd::on) continue; activeRadio='B'; WiFi.mode(WIFI_OFF);
-        bleScanning=true; NimBLEScanResults r=s->getResults(2500,false); bleScanning=false;
-        for(int i=0;i<r.getCount();i++){ const NimBLEAdvertisedDevice* d=r.getDevice(i); classifyBle(d); wdBle(d); }
-        s->clearResults();
+        s->setScanCallbacks(&wdScanCb,false); s->setMaxResults(0); s->setWindow(160);
+        bleScanning=true; s->start(2500,false,true); while(s->isScanning() && wd::on){
+          if(wd::queued()>=32){ SpiLock S(portMAX_DELAY); wd::service(); }   // a Scout Cap round brings dozens at once: do not wait for the end
+          vTaskDelay(pdMS_TO_TICKS(20)); }
+        s->stop(); bleScanning=false; s->setWindow(80); s->setScanCallbacks(nullptr); s->setMaxResults(0xFF);   // back to result lists
         { SpiLock S(portMAX_DELAY); sdlog::service(); wd::service(); bt::service(); } }
       { RadioLock L(portMAX_DELAY);
-        if(wd::on){ activeRadio='W'; WiFi.mode(WIFI_STA); WiFi.disconnect(); esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        if(wd::on && (scout::run!=scout::P_FULL || (++wdSkip%3==0 && ESP.getFreeHeap()>60000))){ activeRadio='W'; WiFi.mode(WIFI_STA); WiFi.disconnect(); esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
           scanWifiOnce();
           if(++wdCycle%4==0) wifiMonitorDeauth(120);   // every channel, ~1.8 s: on the move, the network scan matters more
           WiFi.mode(WIFI_OFF); }
@@ -1427,7 +1439,7 @@ static void drawGps(){
   if(!G.found){
     rowAt(0,LK_RED,"SEARCHING");
     d.setTextSize(1); d.setFont(&fonts::Font2); d.setTextColor(DIM_L,BG);
-    snprintf(b,sizeof(b),"trying Grove G%d at %lu",G.pin,(unsigned long)G.baud); d.drawString(b,6,Y0+RH+6);
+    snprintf(b,sizeof(b),"trying G%d at %lu",G.pin,(unsigned long)G.baud); d.drawString(b,6,Y0+RH+6);
     d.drawString("listen only, nothing is sent",6,Y0+RH+24);
     d.setFont(&fonts::Font0);
   } else {
@@ -1677,7 +1689,12 @@ static void drawWardriveL(){
   else snprintf(b,sizeof b,"CAM %u  ALPR %u  DRN %u  HAK %u  TRK %u",wdNeat[0],wdNeat[1],wdNeat[2],wdNeat[3],wdNeat[4]);
   marqueeL(g,b,4,HDR_L+66,232,17);   // scrolls when it does not fit (the StickS3 cut off TRK)
   g.setTextColor(DIM_L,BG);
-  if(wd::lastName[0]){ snprintf(b,sizeof b,"last: %s",wd::lastName); fitString(g,b,4,HDR_L+84,232); }
+  if(scout::present && (wd::startMs && (millis()/4000)%2==0)){   // the cap: what it covers, every other 4 s
+    if(scout::run==scout::P_FULL) snprintf(b,sizeof b,"cap: 2.4 + 5 GHz   5G nets %lu",(unsigned long)wd::n5);
+    else if(scout::run==scout::P_LISTEN) snprintf(b,sizeof b,"cap: 5G ch 52-144 (Silent)  %lu",(unsigned long)wd::n5);
+    else snprintf(b,sizeof b,"cap: waiting for a GPS fix");
+    fitString(g,b,4,HDR_L+84,232); }
+  else if(wd::lastName[0]){ snprintf(b,sizeof b,"last: %s",wd::lastName); fitString(g,b,4,HDR_L+84,232); }
   else if(wd::path[0]) g.drawString(wd::path+5,4,HDR_L+84);
   g.setFont(&fonts::Font0);
   hintL(B->cardputer?"Esc = stop    L = lock    H = keys":"SIDE = stop    hold both = lock");
@@ -1844,7 +1861,7 @@ static void drawNetInfoL(){
   g.setFont(&fonts::Font0); g.pushSprite(0,0);
 }
 // About (Status > About, from FUD-Boy): what this unit is and how it is doing. Scrolls.
-static int aboutSel=0; static const int ABOUT_N=18;
+static int aboutSel=0; static const int ABOUT_N=19;
 static void aboutRow(int i,char* L,char* R,uint16_t& c){
   auto kv=[&](const char* k,const char* v){ snprintf(L,ROWL,"%s",k); snprintf(R,ROWR,"%s",v); };
   char v[ROWR];
@@ -1868,6 +1885,7 @@ static void aboutRow(int i,char* L,char* R,uint16_t& c){
     case 15: snprintf(L,ROWL,"FUD-Boy, FUD-Deck"); c=DIM_L; break;
     case 16: snprintf(L,ROWL,"SquachWatch-CYD"); c=DIM_L; break;
     case 17: snprintf(L,ROWL,"OUI-SPY Pwnagotchi"); c=DIM_L; break;
+    case 18: kv("Scout Cap",scout::present?scout::fw:"--"); break;
   } }
 static void drawAboutL(){ menuLF("ABOUT",ABOUT_N,aboutSel,aboutRow); }
 static void drawChansL(){
@@ -2185,7 +2203,11 @@ void setup(){
   clk::begin();
   // StickS3: the Grove 5V comes from the PMIC's boost, off unless ext output is on. The GPS needs it.
   if(B->groveA>=0 && !B->cardputer) M5.Power.setExtOutput(true);
-  if(B->groveA>=0) gps::begin(B->groveA,B->groveB);   // Grove GPS (listen only)
+  // A Scout Cap uses the same header pins as a Hydra RF, for other things. Its GNSS talks once a
+  // second, so listen for that first: heard, and the RF probe below never touches those pins.
+  bool hdrGps=false;
+  if(B->hdrGpsA>=0){ hdrGps=gps::headerProbe(B->hdrGpsA, prefs.getBool("hdrgps",false)?3500:1300);
+    if(hdrGps!=prefs.getBool("hdrgps",false)) prefs.putBool("hdrgps",hdrGps); }   // remembered: a cap seen last time gets longer to start
 #ifdef FUD_DEV_MUTE
   setSound(1);   // bench builds start muted during development (not saved). Remove the flag when done.
 #endif
@@ -2199,15 +2221,22 @@ void setup(){
   NimBLEDevice::init("");
   // Probe the RF backpack (optional). Its scanners run only if it is present, so the same
   // build works on a bare StickS3 or Cardputer ADV. Unknown board: no probe, pins untouched.
-  if(B->known){
+  if(B->known){   // SPI pins are set either way: the SD card uses them
     RF_SCK=B->sck; RF_MISO=B->miso; RF_MOSI=B->mosi; CC_CS=B->ccCs; NRF_CSN=B->nrfCsn; NRF_CE=B->nrfCe;
     if(B->sdCs>=0){ pinMode(B->sdCs,OUTPUT); digitalWrite(B->sdCs,HIGH); }   // SD shares the bus: keep it deselected
-    pinMode(CC_CS,OUTPUT);  csHi(CC_CS);
-    pinMode(NRF_CSN,OUTPUT); csHi(NRF_CSN);
-    pinMode(NRF_CE,OUTPUT);  digitalWrite(NRF_CE,LOW);
+    if(!hdrGps){
+      pinMode(CC_CS,OUTPUT);  csHi(CC_CS);
+      pinMode(NRF_CSN,OUTPUT); csHi(NRF_CSN);
+      if(!B->cardputer){ pinMode(NRF_CE,OUTPUT); digitalWrite(NRF_CE,LOW); }   // G4 on the Cardputer: a Scout Cap must never see it driven
+    }
     rfspi.begin(RF_SCK,RF_MISO,RF_MOSI,-1);
-    ccPresent=ccProbe(); nrfPresent=nrfProbe();
+    if(!hdrGps){ ccPresent=ccProbe(); nrfPresent=nrfProbe(); }
+    if(nrfPresent && B->cardputer){ pinMode(NRF_CE,OUTPUT); digitalWrite(NRF_CE,LOW); }
+    if(B->cardputer && !hdrGps && !ccPresent && !nrfPresent){ pinMode(CC_CS,INPUT); pinMode(NRF_CSN,INPUT); }   // nothing there: let go
   }
+  // Grove GPS, and the header pins while no RF board has them (a Scout Cap whose GNSS was slow to start).
+  { bool rf=ccPresent||nrfPresent;
+    if(B->groveA>=0) gps::begin(B->groveA,B->groveB,rf?-1:B->hdrGpsA,rf?-1:B->hdrGpsB); }
   sdlog::begin(); wd::begin(); bt::begin(); setRowsBuild(); statusRowsBuild(); toysRowsBuild();   // before the scan task: the bus is still ours alone
   Serial.printf("Board: %s  PSRAM %u KB  display %dx%d\n", B->name, (unsigned)(ESP.getPsramSize()/1024),
                 (int)M5.Display.width(), (int)M5.Display.height());
@@ -2221,6 +2250,7 @@ void setup(){
   Serial.printf("FUD Firmware %s up. Find Unwelcome Devices.\n", FUD_VERSION);
   Serial.println("[telem] ready: state, shot, ver, help");
 }
+static bool scoutTried=false;
 void loop(){
   M5.update();
   telem::poll();   // bench serial: state / shot / ver (read-only; fake under FUD_BENCH)
@@ -2231,6 +2261,8 @@ void loop(){
   bool btnEdge = M5.BtnA.wasPressed()||M5.BtnB.wasPressed()||M5.BtnA.wasReleased()||M5.BtnB.wasReleased();
   // (song stops via Settings toggle or when it finishes; navigation no longer kills it)
   buttons(); keysPoll(); detectDoubleTap(); gps::poll(); bt::tick();
+  if(gps::onHeader && gps::S.found && !scoutTried){ scoutTried=true; scout::begin(); }   // a GNSS on the header: is a Scout Cap's C5 there too?
+  scout::tick();
   if(btnEdge && !screenLock) wake(holdForMode());   // button activity keeps the screen on (long in menus/waterfall)
   if(!graceUntil && scanCycles) graceUntil=millis()+15000;   // first round done: 15 s more of grace
   { static bool gpsSeen=false; if(gps::S.seen!=gpsSeen){ gpsSeen=gps::S.seen; statusRowsBuild(); uiDirty=true; } }   // a GPS answered: GPS, Wardrive appear

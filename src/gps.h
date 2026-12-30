@@ -1,8 +1,10 @@
-// GPS on the Grove port (Cardputer ADV, StickS3). Listen only: nothing is ever written to the module.
-// Finds it on its own: each Grove pin as RX at 115200, 9600 and 38400, 1.6 s per try, without
-// blocking the loop. Once NMEA with a good checksum arrives it stays put. If the data stops for
+// GPS on the Grove port (Cardputer ADV, StickS3) or on the Cardputer ADV's 14-pin header (Pingequa
+// Scout Cap). Listen only: nothing is ever written to the module.
+// Finds it on its own: the header pins at 115200, then each Grove pin as RX at 115200, 9600 and
+// 38400, 1.6 s per try, without blocking the loop. Once NMEA with a good checksum arrives it stays put. If the data stops for
 // 15 s it starts looking again. Parses RMC (time, date, fix, position, speed) and GGA (quality,
-// satellites in use, HDOP, altitude). Positions are decimal degrees.
+// satellites in use, HDOP, altitude). Positions are decimal degrees. Keeps the last 16 s of fixes, so
+// a device heard a few seconds ago can be saved where it was heard (at).
 #pragma once
 #include <Arduino.h>
 #include "clock.h"
@@ -23,20 +25,65 @@ struct State {
 };
 static State S;
 
-static int8_t candPins[2] = {-1, -1};
-static const uint32_t CAND_BAUD[3] = {115200, 9600, 38400};
+struct Cand { int8_t pin; uint32_t baud; };
+static Cand cands[8]; static int candN = 0;
+static bool onHeader = false;   // the GPS that answered is on the 14-pin header, not the Grove port
+static int8_t hdr[2] = {-1, -1};
 static int cand = 0; static uint32_t candT = 0, candGood0 = 0;
 static char line[100]; static int len = 0;
 
+// Fixes by the time they arrived (millis). The loop writes, the scan task reads.
+struct Fix { uint32_t ms; int32_t lat, lon; int16_t alt; uint16_t acc; };   // microdegrees, metres
+static const int HN = 16; static Fix hist[HN]; static int histN = 0, histAt = 0;
+static portMUX_TYPE histMux = portMUX_INITIALIZER_UNLOCKED;
+static const uint32_t NEAR_MS = 3000;       // no fix this close to the moment = position not known
+static void remember() {
+  Fix f{millis(), (int32_t)lround(S.lat * 1e6), (int32_t)lround(S.lon * 1e6), (int16_t)S.altM,
+        (uint16_t)(S.hdop > 0 ? S.hdop * 5.0f + 0.5f : 50)};                 // rough: HDOP x 5 m
+  portENTER_CRITICAL(&histMux); hist[histAt] = f; histAt = (histAt + 1) % HN; if (histN < HN) histN++; portEXIT_CRITICAL(&histMux);
+}
+// Where we were at a moment (millis): between the fixes on each side of it, or the nearest one.
+static bool at(uint32_t ms, Fix& out) {
+  Fix a{}, b{}; bool ha = false, hb = false;                                  // a: last fix before, b: first fix after
+  portENTER_CRITICAL(&histMux);
+  for (int i = 0; i < histN; i++) { const Fix& f = hist[i]; int32_t d = (int32_t)(f.ms - ms);
+    if (d <= 0) { if (!ha || (int32_t)(f.ms - a.ms) > 0) { a = f; ha = true; } }
+    else if (!hb || (int32_t)(f.ms - b.ms) < 0) { b = f; hb = true; } }
+  portEXIT_CRITICAL(&histMux);
+  uint32_t da = ha ? ms - a.ms : UINT32_MAX, db = hb ? b.ms - ms : UINT32_MAX;
+  if (da > NEAR_MS && db > NEAR_MS) return false;
+  if (ha && hb && b.ms - a.ms <= 2 * NEAR_MS && labs(b.lon - a.lon) < 1000000) {   // not across the date line
+    float k = (float)da / (float)(b.ms - a.ms); out = da <= db ? a : b;
+    out.lat = a.lat + (int32_t)((b.lat - a.lat) * k); out.lon = a.lon + (int32_t)((b.lon - a.lon) * k);
+  } else out = da <= db ? a : b;
+  out.ms = ms; return true;
+}
+#ifdef FUD_BENCH
+// Bench: pretend the live sentences carry a fix, moving slowly north (indoors there is none).
+static bool fake = false; static double fakeLat = 0, fakeLon = 0;
+#endif
+
 static void tryCand() {
-  S.pin = candPins[cand % 2]; S.baud = CAND_BAUD[(cand / 2) % 3];
-  Serial1.end(); Serial1.begin(S.baud, SERIAL_8N1, S.pin, -1);   // TX unused: listen only
+  S.pin = cands[cand].pin; S.baud = cands[cand].baud;
+  Serial1.end(); Serial1.setRxBufferSize(1024);                    // one second of sentences: a busy loop drops none
+  Serial1.begin(S.baud, SERIAL_8N1, S.pin, -1);                    // TX unused: listen only
   candT = millis(); candGood0 = S.good; len = 0;
 }
-static void begin(int8_t pinA, int8_t pinB) {
-  if (pinA < 0) return;
-  candPins[0] = pinA; candPins[1] = pinB < 0 ? pinA : pinB;
-  S.enabled = true; cand = 0; tryCand();
+static void poll();
+// Before anything drives the 14-pin header: is a GPS talking on it? Waits up to ms, returns as
+// soon as one good sentence is in. Only listens, so any other board on the header is safe.
+static bool headerProbe(int8_t pin, uint32_t ms) {
+  cands[0] = {pin, 115200}; candN = 1; cand = 0; S.enabled = true; tryCand();
+  for (uint32_t t = millis(); millis() - t < ms && !S.found;) { poll(); delay(2); }
+  onHeader = S.found; return S.found;
+}
+// Grove pins, plus the header pins when no RF board uses them (-1 = none).
+static void begin(int8_t pinA, int8_t pinB, int8_t hdrA = -1, int8_t hdrB = -1) {
+  candN = 0; hdr[0] = hdrA; hdr[1] = hdrB;
+  for (int8_t p : hdr) if (p >= 0) cands[candN++] = {p, 115200};
+  for (uint32_t b : {115200, 9600, 38400}) { if (pinA >= 0) cands[candN++] = {pinA, b}; if (pinB >= 0) cands[candN++] = {pinB, b}; }
+  S.enabled = candN > 0; cand = 0;
+  if (S.enabled && !S.found) tryCand();                            // the header probe may have found it already
 }
 
 static bool sumOk(const char* s) {
@@ -62,9 +109,13 @@ static void sentence(char* s) {
     if (strlen(f[1]) >= 6) snprintf(S.utc, sizeof S.utc, "%.2s:%.2s:%.2s", f[1], f[1] + 2, f[1] + 4);
     if (strlen(f[9]) >= 6) snprintf(S.date, sizeof S.date, "%.2s/%.2s/%.2s", f[9] + 4, f[9] + 2, f[9]);
     S.status = f[2][0] ? f[2][0] : '-';
+#ifdef FUD_BENCH
+    if (fake) { fakeLat += 0.0001; S.lat = fakeLat; S.lon = fakeLon; S.status = 'A'; S.hdop = 1; S.hasPos = true; S.lastFixMs = millis();
+      remember(); clk::fromGps(clk::epochFromNmea(f[1], f[9]), 0); return; }
+#endif
     if (S.status == 'A' && f[3][0] && f[5][0]) {
       S.lat = nmeaDeg(f[3], f[4]); S.lon = nmeaDeg(f[5], f[6]); S.hasPos = true; S.lastFixMs = millis();
-      S.kmh = atof(f[7]) * 1.852f;
+      S.kmh = atof(f[7]) * 1.852f; remember();
       clk::fromGps(clk::epochFromNmea(f[1], f[9]), 0);   // a valid fix carries trusted UTC
     }
   } else if (!strcmp(t, "GGA") && n > 9) {
@@ -82,10 +133,11 @@ static void poll() {
   }
   uint32_t now = millis();
   if (!S.found) {
-    if (S.good > candGood0) { S.found = true; S.seen = true; Serial.printf("[gps] NMEA on Grove G%d @ %lu\n", S.pin, (unsigned long)S.baud); }
-    else if (now - candT > 1600) { cand = (cand + 1) % 6; tryCand(); }
+    if (S.good > candGood0) { S.found = true; S.seen = true; onHeader = S.pin == hdr[0] || S.pin == hdr[1];
+      Serial.printf("[gps] NMEA on %s G%d @ %lu\n", onHeader ? "header" : "Grove", S.pin, (unsigned long)S.baud); }
+    else if (candN > 1 && now - candT > 1600) { cand = (cand + 1) % candN; tryCand(); }
   } else if (now - S.lastGood > 15000) {
-    S.found = false; Serial.println("[gps] data stopped, searching"); cand = (cand + 1) % 6; tryCand();
+    S.found = false; Serial.println("[gps] data stopped, searching"); cand = (cand + 1) % candN; tryCand();
   }
 }
 // A fix that is current: RMC said A within the last 5 s.

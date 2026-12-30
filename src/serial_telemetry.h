@@ -85,9 +85,13 @@ static void dumpState() {
   { char t[24]; clk::stamp(t, sizeof(t)); Serial.printf("[state] clock=%s %s\n", clk::sourceName(), t); }
   if (sdlog::avail) Serial.printf("[state] sdlog on=%d card=%d file=%s written=%lu queued=%d dropped=%lu\n", sdlog::on ? 1 : 0,
                                   sdlog::present() ? 1 : 0, sdlog::path, (unsigned long)sdlog::written, sdlog::queued(), (unsigned long)sdlog::dropped);
-  if (wd::avail) Serial.printf("[state] wardrive on=%d buf=%d file=%s wifi=%lu ble=%lu lastmin=%lu written=%lu queued=%d dropped=%lu seen=%lu\n", wd::on ? 1 : 0,
+  if (wd::avail) Serial.printf("[state] wardrive on=%d buf=%d file=%s wifi=%lu ble=%lu lastmin=%lu written=%lu queued=%d dropped=%lu seen=%lu 5g=%lu louder=%lu nopos=%lu\n", wd::on ? 1 : 0,
                                wd::buf ? 1 : 0, wd::path, (unsigned long)wd::nWifi, (unsigned long)wd::nBle, (unsigned long)wd::lastMinute(),
-                               (unsigned long)wd::written, wd::queued(), (unsigned long)wd::dropped, (unsigned long)wd::seenCount);
+                               (unsigned long)wd::written, wd::queued(), (unsigned long)wd::dropped, (unsigned long)wd::seenCount,
+                               (unsigned long)wd::n5, (unsigned long)wd::louder, (unsigned long)wd::noPos);
+  if (scout::open) Serial.printf("[state] scout present=%d fw=%s ble=%d plan=%d run=%d region=%s lines=%lu bad=%lu nets=%lu bles=%lu sweeps=%lu sweepms=%lu capdropped=%lu\n",
+                                 scout::present ? 1 : 0, scout::fw, scout::hasBle ? 1 : 0, scout::want, scout::run, scout::regionUs ? "US" : "DE", (unsigned long)scout::lines, (unsigned long)scout::bad,
+                                 (unsigned long)scout::nets, (unsigned long)scout::bles, (unsigned long)scout::sweeps, (unsigned long)scout::sweepMs, (unsigned long)scout::capDropped);
   Serial.printf("[state] counts cam=%lu drn=%lu hak=%lu atk=%lu trk=%lu sub=%lu\n",
                 (unsigned long)cntCam, (unsigned long)cntDrn, (unsigned long)cntHak,
                 (unsigned long)cntAtk, (unsigned long)cntTrk, (unsigned long)cntSub);
@@ -145,6 +149,7 @@ static void help() {
   Serial.println("[telem] anim [spin|sweep] - trigger the Home idle wheel/radar now (blank = random)");
   Serial.println("[telem] survey [on [secs]|off] - what each radio last heard; on = every 20 s (or secs), also to the SD log");
   Serial.println("[telem] fakedeauth <count> [ch] - feed the deauth judgement as if heard (nothing sent)");
+  Serial.println("[telem] fakefix <lat> <lon>|off, silent on|off, scout <@line> - wardrive and Scout Cap bench");
   Serial.println("[telem] setrow <name> - open Settings with the cursor on that row (no change made)");
 #endif
 }
@@ -230,6 +235,12 @@ static void poll() {
     if (n <= 0) Serial.println("[telem] fakedeauth <count> [channel]");
     else { deauthJudge((uint32_t)n, (uint8_t)ch, 7, false, src, -60); Serial.printf("[telem] fakedeauth %d ch%d\n", n, ch); }
   }
+  else if (c == "fakefix") {   // bench: fakefix <lat> <lon> = live sentences count as a fix there, fakefix off. Rows go to the card: sdrm after
+    int s2 = arg.indexOf(' '); gps::fake = s2 > 0;
+    if (gps::fake) { gps::fakeLat = arg.substring(0, s2).toDouble(); gps::fakeLon = arg.substring(s2 + 1).toDouble(); }
+    Serial.printf("[telem] fakefix %s\n", gps::fake ? "on" : "off"); }
+  else if (c == "silent") { silentMode = arg != "off"; uiDirty = true; Serial.printf("[telem] silent %s (not saved)\n", silentMode ? "on" : "off"); }
+  else if (c == "scout") { static char sl[256]; snprintf(sl, sizeof sl, "%s", arg.c_str()); scout::handle(sl); }   // bench: feed a line as if the cap sent it
   else if (c == "fake") { String al = arg; al.toLowerCase(); fakeInject(al); }
   else if (c == "go") {   // bench: jump to a screen without pressing keys blind
     String al = arg; al.toLowerCase();

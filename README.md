@@ -32,15 +32,15 @@ turns on the matching screen layout, controls, and features.
 | Screen | Portrait, two buttons | Landscape, keyboard |
 | RF board (optional) | Pingequa RF Pack S3, or S3-RF924 (adds an SD slot) | Pingequa Hydra RF (424 or 924) |
 | Sub-GHz waterfall | 433 MHz, plus 915 MHz (902 to 928) | 433 MHz, plus 915 MHz (902 to 928) |
-| GPS (optional) | Any NMEA GPS on the Grove port | Any NMEA GPS on the Grove port |
+| GPS (optional) | Any NMEA GPS on the Grove port | Any NMEA GPS on the Grove port, or the one in a Pingequa Scout Cap |
 | SD card | With the S3-RF924: detection log, and opt-in wardriving | Detection log, and opt-in wardriving |
 | IR (TV-B-Gone) | Built in | Built in |
 
 ### What each combination can do
 
 FUD finds the RF board, the SD card and the GPS on its own at boot, and shows only
-the menus the hardware can use. Nothing to configure. Every combination below was
-tested on v0.69b.
+the menus the hardware can use. Nothing to configure. The combinations below were
+tested on v0.69b, the Scout Cap on v0.71b.
 
 | Setup | WiFi + Bluetooth detection | Sub-GHz and 2.4 GHz radios | SD log | Wardriving (with a GPS) |
 |---|---|---|---|---|
@@ -49,8 +49,9 @@ tested on v0.69b.
 | StickS3 + S3-RF924 | yes | yes | yes | **yes** |
 | Cardputer ADV alone | yes | no | yes (built-in slot) | **yes** |
 | Cardputer ADV + Hydra RF 424 or 924 | yes | yes | yes (built-in slot) | **yes** |
+| Cardputer ADV + [Scout Cap](https://wiki.pingequa.com/scout-cap) | yes | no | yes (built-in slot) | **yes, 5 GHz too**, GPS included |
 
-Add a GPS and every setup with an SD card wardrives: three of the five. Any NMEA
+Add a GPS and every setup with an SD card wardrives: three of the five, and the Scout Cap brings its own. Any NMEA
 GPS on the Grove port should work. Tested with the
 [M5Stack Unit GPS](https://docs.m5stack.com/en/unit/Unit_GPS). Status > GPS and
 Wardrive appear a few seconds after the GPS starts talking, even if it is plugged
@@ -393,7 +394,7 @@ Both stay on the card. Nothing is uploaded or sent anywhere. Use a FAT32 card
 format for larger cards. On the StickS3 the Grove GPS runs from the Stick's
 5V output, which FUD turns on at boot, so a GPS shortens the battery time.
 
-GPS and Wardrive appear in Status once a GPS answers on the Grove port, a few seconds after power on
+GPS and Wardrive appear in Status once a GPS answers on the Grove port or in a Scout Cap, a few seconds after power on
 (FUD searches the pins and baud rates first). With no GPS plugged in they stay hidden. Waterfall needs
 an RF board and Traffic its 2.4 GHz radio, so without one they are not in Toys either.
 
@@ -401,7 +402,7 @@ FUD checks for a card once at boot. With no card (or a pack without a slot), SD
 Log, Bat Test and Wardrive are hidden until the next reboot, so put the card in
 before powering on.
 
-- **GPS** (Status > GPS, a GPS on the Grove port): fix, satellites, position,
+- **GPS** (Status > GPS, a GPS on the Grove port or in a Scout Cap): fix, satellites, position,
   and the UTC time. FUD only listens to the module and finds its pin and baud
   rate (115200, 9600, or 38400) on its own. The first fix also sets the clock
   used by the SD log.
@@ -414,9 +415,22 @@ before powering on.
   happens every few hours.
 - **Wardrive** (Status > Wardrive, needs a GPS and a card) is a mode, not a background setting. It warns
   first, because the file shows where you went, and runs only while its screen
-  is open. Every WiFi network and Bluetooth LE device heard is saved once, with
-  its GPS position, to `/fud/wigle_YYYYMMDD_HHMMSS.csv` (WiGLE CSV 1.6, one file
+  is open. Every WiFi network and Bluetooth LE device heard is saved, with the GPS
+  position at the moment it was heard, and once more each time it is heard
+  clearly stronger (8 dB), which helps WiGLE place it. Rows go to `/fud/wigle_YYYYMMDD_HHMMSS.csv` (WiGLE CSV 1.6, one file
   per session). Nothing is saved without a GPS fix.
+  - With a **Pingequa Scout Cap** on the Cardputer ADV, the cap's ESP32-C5 scans
+    WiFi while the Cardputer listens for Bluetooth, and 5 GHz networks are saved
+    too. What it covers follows the Silent setting. Silent OFF: every channel of
+    both bands, about every 3 seconds, sending probe requests like any active scan.
+    Silent ON: only 5 GHz channels 52 to 144, which the cap scans by listening
+    alone; the Cardputer covers 2.4 GHz, and 5 GHz channels 36 to 48 and 149 to 165
+    are not heard. The bottom line of the screen says which. The cap starts once
+    there is a GPS position. Channels follow US rules in the Americas and German
+    rules elsewhere. The cap keeps its stock firmware (tested with 0.2.0).
+  - Left alone, the cap's stock firmware scans on its own and broadcasts what it
+    finds over ESP-NOW. FUD stops that within a few seconds of power-on and keeps it
+    stopped while it runs, wardriving or not.
   - Bluetooth and WiFi scans run back to back, about one round every five
     seconds. Sub-GHz and the 2.4 GHz sweep pause, in either Radios mode.
     Every fourth round also listens for deauth attacks on every channel, a
