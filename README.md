@@ -231,7 +231,7 @@ The keyboard does the same jobs as the StickS3's buttons, one key each. Press
 | L | Lock the screen. Any key wakes it |
 | H | Help: every key on one screen |
 
-The header shows what is on: TX while Silent is off or a Scout Cap is scanning, WD while wardriving, MUTE,
+The header shows what is on: TX while Silent is off, a Scout Cap is scanning or a computer has it in companion mode, WD while wardriving, MUTE,
 and the radio letter. Screens with special keys, like TV-B-Gone, name them
 along the bottom.
 
@@ -328,7 +328,8 @@ Cardputer ADV).
 - **Silent:** ON by default. WiFi scans stay passive: FUD listens and sends no
   probe requests. Turning it OFF shows a warning first, because active probes let
   nearby receivers log the device, and a red TX stays on screen while it is off.
-  It covers FUD's own WiFi. A Scout Cap scans actively while wardriving, see Wardrive below.
+  It covers FUD's own WiFi. A Scout Cap scans actively while wardriving, see Wardrive below,
+  and in companion mode the computer decides.
 - **Radios:** CYCLE (default) or ALL. One radio at a time, or all of them at
   once. See "How Zuse scans" above.
 - **SD Log** (when a card was found at boot): ON by default. See below.
@@ -457,6 +458,16 @@ before powering on.
   5V). The StickS3 reports no battery current, so `bench/tools/battest.py`
   works out the drain per state from the voltage instead. It reads the file
   off the card, or over USB with `--port`.
+
+## Companion mode
+
+Plugged into a computer that asks for it, FUD can be its radio: it hands over every Wi-Fi network and Bluetooth
+device it hears, 5 GHz too with a Scout Cap. It speaks Quartermaster's node protocol, like Pingequa's esp32-c5-companion.
+[WindRF](https://github.com/thoughtfix/windrf) wardrives with it. The screen says COMPANION when it starts and FUD AGAIN when it
+ends. Nothing is flashed, and no setting changes.
+
+**It transmits meanwhile:** Wi-Fi probe requests, as the computer asks, whatever Silent says. The red TX shows it.
+See [docs/companion.md](docs/companion.md).
 
 ## PC link
 

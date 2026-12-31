@@ -5,12 +5,13 @@
 // what it was doing, saved settings untouched. FUD keeps detecting and alarming by itself meanwhile.
 // Listen only: nothing here transmits.
 #pragma once
+#include "usbroom.h"
 
 namespace pclink {
 
 static const int PROTO = 1;
 static const uint32_t TIMEOUT_MS = 10000, STATUS_MS = 5000, REPEAT_MS = 1000;
-static volatile bool on = false;
+volatile bool on = false;
 static volatile uint32_t lost = 0;       // lines the computer was too slow for
 static uint32_t heard = 0, statusAt = 0;
 static int wfWant = -1;                  // the waterfall asked for: 0, 1, 2 as wfSource, -1 none
@@ -25,10 +26,7 @@ static void send(const char* fmt, ...) {
   if (n > (int)sizeof(b) - 7) n = sizeof(b) - 7;
   uint8_t x = 0; for (int i = 1; i <= n; i++) x ^= (uint8_t)b[i];
   n += 1 + snprintf(b + 1 + n, 5, "*%02x\n", x);
-  for (int i = 0; Serial.availableForWrite() < n; i++) {   // never hold a radio up for a computer that stopped reading
-    if (i >= 20) { lost = lost + 1; return; }
-    vTaskDelay(pdMS_TO_TICKS(1));
-  }
+  if (!usbRoom(n, 20)) { lost = lost + 1; return; }
   Serial.write((const uint8_t*)b, n);
 }
 
@@ -42,7 +40,7 @@ static const char* hex(const char* s, char* out, size_t cap) {
 static const char* abilities(char* out, size_t cap) {
   const char* parts[] = {"wifi", "ble", ccPresent ? "cc1101" : nullptr, ccPresent ? "433" : nullptr, ccPresent ? "915" : nullptr,
                          nrfPresent ? "nrf24" : nullptr, B->sdCs >= 0 && sdlog::cardOk ? "sd" : nullptr,
-                         B->irTx >= 0 ? "ir" : nullptr, gps::S.seen ? "gps" : nullptr, B->cardputer ? "keyboard" : nullptr, "screen"};
+                         B->irTx >= 0 ? "ir" : nullptr, gps::S.seen ? "gps" : nullptr, B->cardputer ? "keyboard" : nullptr, "screen", "companion"};
   size_t n = 0; out[0] = 0;
   for (const char* p : parts) if (p) n += snprintf(out + n, n < cap ? cap - n : 0, "%s%s", n ? "+" : "", p);
   return out;
@@ -86,7 +84,7 @@ static void row() {
 static void stop(const char* why) {
   if (!on) return;
   send("K,off,%s", why);
-  on = false; wfWant = -1; pcWf = false;
+  on = false; wfWant = -1; pcWf = false; pcSpi = false;
   if (radiosSet && radiosAll == radiosTo) radiosAll = prefs.getBool("radios", false);   // unless it was changed by hand since
   radiosSet = false;
   toast("PC LINK OFF");
@@ -112,12 +110,29 @@ static void command(String a) {
   send("K,%s", a.c_str());
 }
 
+// Where the GPS says we are, once a second. Without a position: P,0 and the satellites in use.
+static uint32_t gpsAt = 0;
+static void place() {
+  const int sats = gps::S.sats < 0 ? 0 : gps::S.sats;
+  if (!gps::fixed()) { send("P,0,,,,,%d,", sats); return; }
+  char t[12] = ""; if (clk::trusted()) snprintf(t, sizeof t, "%lu", (unsigned long)clk::epochRaw());
+  send("P,1,%.6f,%.6f,%.0f,%d,%d,%s", gps::S.lat, gps::S.lon, gps::S.altM, gps::S.hdop > 0 ? (int)(gps::S.hdop * 5 + 0.5f) : 50, sats, t);
+}
+
 // From the UI loop.
 static void tick() {
   if (!on) return;
   const uint32_t now = millis();
   if (now - heard > TIMEOUT_MS) { stop("silence"); return; }
   if (now - statusAt >= STATUS_MS) { statusAt = now; status(); }
+  if (gps::S.seen && now - gpsAt >= 1000) { gpsAt = now; place(); }
+  // Companion mode: the ESP32's radio is the host's, but the RF board is free for a waterfall.
+  pcSpi = node::running && wfWant >= 0;
+  if (pcSpi) {
+    pcWf = false; SpiLock S(0); if (!S.ok) return;
+    const int was = wfSource; wfSource = wfWant; if (wfSource) ccSweepWF(); else nrfSweepWF();
+    row(); wfSource = was; return;
+  }
   // Whoever holds the device goes first: its own toys, Finder and Wardrive keep the radios.
   pcWf = wfWant >= 0 && mode != MODE_WATERFALL && mode != MODE_TRAFFIC && mode != MODE_SSID && mode != MODE_FINDER && !wardriving();
   if (!pcWf) return;

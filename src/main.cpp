@@ -26,7 +26,7 @@ static const Board* B=&BOARD_STICKS3;
 // nullptr on a board without a known IR pin: TV-B-Gone then sends nothing.
 IRsend* irTx=nullptr;
 
-#define FUD_VERSION "v0.72b"
+#define FUD_VERSION "v0.80b"
 #include "facevec.h"   // vector Zuse, backported from FUD-Deck (thoughtfix, GPL-3.0)
 
 // Colors come from the theme (Settings > Theme). AMBER is the foreground whatever its hue, BG the
@@ -122,7 +122,10 @@ static bool wardriving(){ return (mode==MODE_WARDRIVE || (mode==MODE_HELP && hel
 // Radio toys run from the UI loop and use the radios directly (Wi-Fi scan, CC1101/nRF24 on SPI).
 // A waterfall streamed to a computer (pclink.h) takes the radios the same way.
 static volatile bool pcWf=false;
+static volatile bool pcSpi=false;   // the same in companion mode: only the CC1101 and nRF24 are taken
+
 namespace pclink { static void send(const char* fmt,...) __attribute__((format(printf,1,2))); }   // no-op unless linked
+static volatile bool hostWaits=false;   // companion mode was asked for: cut the round short
 static bool toyMode(){ return pcWf||mode==MODE_WATERFALL||mode==MODE_SSID||mode==MODE_TRAFFIC; }
 // One owner at a time for Wi-Fi scanning and the SPI bus (radios + SD). Two Wi-Fi scans at once
 // double-free the scan list (crashed the Stick: SSID Scan opened mid Wi-Fi phase). The scan
@@ -645,7 +648,7 @@ static void hopPlanBuild(){
 }
 static void wifiMonitorDeauth(uint32_t dwellMs=450){
   deauthBegin(); hopPlanBuild();
-  for(int i=0;i<hopPlanN;i++){ if(toyMode()) break; hopTo(hopPlan[i]); vTaskDelay(pdMS_TO_TICKS(dwellMs)); }   // a toy wants the radio: stop early
+  for(int i=0;i<hopPlanN;i++){ if(toyMode()||hostWaits) break; hopTo(hopPlan[i]); vTaskDelay(pdMS_TO_TICKS(dwellMs)); }   // a toy wants the radio: stop early
   deauthEnd();
 }
 static void deauthEnd(){
@@ -694,6 +697,8 @@ static int CC_CS=2, NRF_CSN=8, NRF_CE=1;
 SPIClass rfspi(FSPI);
 #include "sdlog.h"   // SD detection log (shares this bus; written from the scan task)
 #include "wardrive.h"   // opt-in WiGLE CSV of scanned networks (SD + GPS boards)
+namespace pclink { extern volatile bool on; }   // pclink.h, below: a computer wants detections
+#include "node.h"       // companion mode: a radio for Quartermaster, WindRF or another host on USB
 #include "scout.h"      // Pingequa Scout Cap: 5 GHz networks for wardriving, and keeping the cap silent
 #include "battest.h"    // Settings > Bat Test: battery drain log to SD (SD boards)
 static inline void csHi(int p){ digitalWrite(p,HIGH); }
@@ -729,7 +734,7 @@ static void ccScanSubGhz(){
   rfspi.beginTransaction(SPISettings(1000000,MSBFIRST,SPI_MODE0));
   ccInit433();
   int peak=-200, floor=200; int strong=0;
-  for(int i=0;i<150;i++){ if(toyMode()) break;   // a toy wants the bus: stop early
+  for(int i=0;i<150;i++){ if(toyMode()||hostWaits) break;   // a toy wants the bus: stop early
     int r=ccRssiDbm(); if(r>peak)peak=r; if(r<floor)floor=r; if(r>SUBGHZ_PEAK)strong++; delay(15); } // ~2.3s
   ccStrobe(0x36);                                             // SIDLE
   rfspi.endTransaction();
@@ -850,7 +855,8 @@ static AllScanCb allScanCb;
 // and a street full of devices needs no list in memory.
 class WdScanCb: public NimBLEScanCallbacks { void onResult(const NimBLEAdvertisedDevice* d) override { classifyBle(d); wdBle(d,millis()); } };
 static WdScanCb wdScanCb;
-static bool allKeep(){ return radiosAll && !toyMode() && !wd::on && !(mode==MODE_FINDER&&finderLocked); }
+static bool spiGo(){ return pcSpi ? false : node::running ? pclink::on : radiosAll && !toyMode() && !wd::on; }
+static bool allKeep(){ return radiosAll && !node::want && !toyMode() && !wd::on && !(mode==MODE_FINDER&&finderLocked); }
 static void wifiUp(){ WiFi.mode(WIFI_STA); WiFi.disconnect(); esp_wifi_set_ps(WIFI_PS_MIN_MODEM); }   // modem sleep: coexistence needs it
 static void scanAllRun(NimBLEScan* s){
   RadioLock L(portMAX_DELAY); if(!allKeep()) return;
@@ -877,12 +883,14 @@ static void scanAllRun(NimBLEScan* s){
 // Pauses for the radio toys (they drive the same radios) and for Wardrive (nothing to map).
 static void spiTask(void*){
   for(;;){
-    if(!radiosAll || toyMode() || wd::on){ vTaskDelay(pdMS_TO_TICKS(300)); continue; }
-    if(ccPresent){  SpiLock S(portMAX_DELAY); if(radiosAll&&!toyMode()) ccScanSubGhz(); }
-    if(nrfPresent){ SpiLock S(portMAX_DELAY); if(radiosAll&&!toyMode()) nrfScan24(); }
+    if(!spiGo()){ vTaskDelay(pdMS_TO_TICKS(300)); continue; }
+    if(ccPresent){  SpiLock S(portMAX_DELAY); if(spiGo()) ccScanSubGhz(); }
+    if(nrfPresent){ SpiLock S(portMAX_DELAY); if(spiGo()) nrfScan24(); }
     vTaskDelay(pdMS_TO_TICKS(600));
   }
 }
+
+#include "noderun.h"    // companion mode: the scans
 
 // Radios CYCLE: sequential scan phases, each owns the radio for its window. Missing a
 // signal during another phase is acceptable (this is not a just-in-time
@@ -936,6 +944,7 @@ static void scanTask(void*){
       if(found>-127){ finderRssi=found; finderSmooth=(finderSmooth*2+found)/3; finderSeen=millis(); finderHas=true; }
       s->clearResults(); uiDirty=true; continue;
     }
+    if(node::want){ nodeRun(s); continue; }
     if(radiosAll){ scanAllRun(s); vTaskDelay(pdMS_TO_TICKS(50)); continue; }   // returns when a toy, Finder lock or Wardrive takes over
     // PHASE 1: BLE (~6 s). WiFi radio OFF so only one 2.4 radio is live.
     // Held for the whole scan: a toy that turned Wi-Fi on now would stack Wi-Fi's buffers on the
@@ -946,6 +955,7 @@ static void scanTask(void*){
         svBleN=r.getCount(); svBleBest=best; }
       s->clearResults(); }
     { RadioLock L(portMAX_DELAY); if(!toyMode()){ SpiLock S(portMAX_DELAY); sdlog::service(); wd::service(); bt::service(); } }   // SD writes: Wi-Fi off (heap high), bus ours
+    if(node::want) continue;   // a host is waiting
     // PHASE 2/3: WiFi on for the scan + deauth monitor, then off again.
     { RadioLock L(portMAX_DELAY);
       if(!toyMode()){ activeRadio='W'; WiFi.mode(WIFI_STA); WiFi.disconnect(); esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
@@ -2238,7 +2248,7 @@ void setup(){
   // Grove GPS, and the header pins while no RF board has them (a Scout Cap whose GNSS was slow to start).
   { bool rf=ccPresent||nrfPresent;
     if(B->groveA>=0) gps::begin(B->groveA,B->groveB,rf?-1:B->hdrGpsA,rf?-1:B->hdrGpsB); }
-  sdlog::begin(); wd::begin(); bt::begin(); setRowsBuild(); statusRowsBuild(); toysRowsBuild();   // before the scan task: the bus is still ours alone
+  node::begin(); sdlog::begin(); wd::begin(); bt::begin(); setRowsBuild(); statusRowsBuild(); toysRowsBuild();   // before the scan task: the bus is still ours alone
   Serial.printf("Board: %s  PSRAM %u KB  display %dx%d\n", B->name, (unsigned)(ESP.getPsramSize()/1024),
                 (int)M5.Display.width(), (int)M5.Display.height());
   Serial.printf("RF Pack: CC1101=%s nRF24=%s\n", ccPresent?"yes":"no", nrfPresent?"yes":"no");
@@ -2263,7 +2273,7 @@ void loop(){
   // (song stops via Settings toggle or when it finishes; navigation no longer kills it)
   buttons(); keysPoll(); detectDoubleTap(); gps::poll(); bt::tick();
   if(gps::onHeader && gps::S.found && !scoutTried){ scoutTried=true; scout::begin(); }   // a GNSS on the header: is a Scout Cap's C5 there too?
-  scout::tick();
+  scout::tick(); node::tick(); if(node::heard || pclink::on) usbKeep();
   if(btnEdge && !screenLock) wake(holdForMode());   // button activity keeps the screen on (long in menus/waterfall)
   if(!graceUntil && scanCycles) graceUntil=millis()+15000;   // first round done: 15 s more of grace
   { static bool gpsSeen=false; if(gps::S.seen!=gpsSeen){ gpsSeen=gps::S.seen; statusRowsBuild(); uiDirty=true; } }   // a GPS answered: GPS, Wardrive appear
@@ -2273,7 +2283,7 @@ void loop(){
   if(restoreVolAt && now>restoreVolAt){ M5.Speaker.setVolume(applyVol(80)); restoreVolAt=0; } // back to UI volume after an alarm
 
   // A toy just opened during the BLE phase: end that scan now so the lock frees in ms, not 6 s.
-  if(toyMode() && bleScanning){ bleScanning=false; NimBLEDevice::getScan()->stop(); }
+  if((toyMode() || hostWaits) && bleScanning){ bleScanning=false; NimBLEDevice::getScan()->stop(); }
   // SSID scanner: refresh the network list every ~3 s while viewing
   if(mode==MODE_SSID && displayOn && now-ssidLast>3000){ RadioLock L(0); if(L.ok){ ssidLast=now; scanSsids(); uiDirty=true; } }   // busy: try next loop
 

@@ -92,6 +92,7 @@ static void dumpState() {
                                wd::buf ? 1 : 0, wd::path, (unsigned long)wd::nWifi, (unsigned long)wd::nBle, (unsigned long)wd::lastMinute(),
                                (unsigned long)wd::written, wd::queued(), (unsigned long)wd::dropped, (unsigned long)wd::seenCount,
                                (unsigned long)wd::n5, (unsigned long)wd::louder, (unsigned long)wd::noPos);
+  Serial.printf("[state] companion run=%d asked=%lu unsent=%lu sweeps=%lu dropped=%lu\n", node::running, (unsigned long)node::asked, (unsigned long)node::unsent, (unsigned long)node::sweeps, (unsigned long)node::dropped);
   if (scout::open) Serial.printf("[state] scout present=%d fw=%s ble=%d plan=%d run=%d region=%s lines=%lu bad=%lu nets=%lu bles=%lu sweeps=%lu sweepms=%lu capdropped=%lu\n",
                                  scout::present ? 1 : 0, scout::fw, scout::hasBle ? 1 : 0, scout::want, scout::run, scout::regionUs ? "US" : "DE", (unsigned long)scout::lines, (unsigned long)scout::bad,
                                  (unsigned long)scout::nets, (unsigned long)scout::bles, (unsigned long)scout::sweeps, (unsigned long)scout::sweepMs, (unsigned long)scout::capDropped);
@@ -194,6 +195,7 @@ static void poll() {
   if (!readLine(line)) return;
   line.trim();
   if (!line.length()) return;
+  if (line[0] == '#') { node::command(line.c_str()); return; }   // a host that speaks to a companion
   int sp = line.indexOf(' ');
   String c = (sp < 0 ? line : line.substring(0, sp));
   String arg = (sp < 0 ? String("") : line.substring(sp + 1));

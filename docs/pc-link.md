@@ -68,6 +68,7 @@ a waterfall needs `cc1101` or `nrf24`, and a map of detections needs a `gps`, on
 | `gps` | a GPS has answered since boot |
 | `keyboard` | a keyboard, as on the Cardputer ADV |
 | `screen` | a screen of its own |
+| `companion` | [companion mode](companion.md): it can also be a plain radio for the computer, networks and all. That one transmits |
 
 A Cardputer ADV with no RF board and an SD card, for example:
 
@@ -81,8 +82,8 @@ ESP32-S3 boards with built-in USB all look alike to the computer (vendor 0x303A)
 which is the board's MAC address. To tell which ones run FUD, open each one you mean to ask, send `link on`, and
 wait up to 3 seconds for an `H` line. If it comes, send `link off`: FUD goes back to what it was doing at once.
 
-- **Send `link on` again every second until `H` comes.** A board nobody was reading has its USB buffer full of its
-  ordinary log, and FUD drops a line rather than wait for room, so the first answer can be lost
+- **Send `link on` again every second until `H` comes.** Before v0.80b the first answer to a port just opened could be
+  lost
 - **Only ask ports you mean to.** A board that runs other firmware may read the line as a command of its own
 - **Remember the MAC, not the port name.** Port names change when boards are plugged in again. On Linux,
   `/dev/serial/by-id/` names each port by its MAC
@@ -100,6 +101,7 @@ come from strangers.
 | `D` | a detection: key, heard by (`B` Bluetooth, `W` Wi-Fi, `R` the RF board), category, confidence, dBm, alarming kind, is a network name, label (hex), name (hex). At most once a second for each |
 | `F` | one round of Wi-Fi listening: channel of the last deauth, deauths, disassociations, any to everyone, reason, sender, dBm |
 | `J` | 2.4 GHz channels busy, out of how many. FUD calls it jamming at 40 or more twice running |
+| `P` | once a second when it has a GPS: 1 and then latitude, longitude, altitude in m, accuracy in m, satellites used, and the time (seconds since 1970, empty until known). Without a position: 0, and only the satellites |
 | `G` | 433 MHz: strongest and weakest dBm, and how many samples were strong |
 | `W` | a waterfall row: `24`, `433` or `915`, first and last kHz, then a digit from 0 to 8 for each step |
 | `K` | a command was taken. `off` gives the reason: `asked` or `silence` |
@@ -116,6 +118,7 @@ at the end instead, so skip what you do not know.
 | FUD | Protocol | Changes |
 |---|---|---|
 | v0.70b | 1 | the PC link, with the abilities field in `H` |
+| v0.80b | 1 | the `P` line and the `companion` ability. The first answers after opening the port are no longer lost |
 
 A program that also meets FUD builds without the abilities field can still judge the board by the `H` fields before
 it: `cc1101` means `433` and `915`, `nrf24` means `nrf24`, and every FUD has `wifi` and `ble`.

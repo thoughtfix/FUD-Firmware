@@ -16,13 +16,15 @@
 // round. Fitting the cap is the choice to scan with it, so FUD's Silent setting does not limit it:
 // Silent is about FUD's own radio. The screen shows TX while the cap scans.
 //
+// In companion mode (node.h) it scans the 5 GHz channels of the host's plan and what it hears goes to the host.
+//
 // The loop runs this (tick). Networks go to wd::captureNet and to FUD's own matching (netMatch).
 // Included from main.cpp after wardrive.h, gps.h and netMatch.
 #pragma once
 
 namespace scout {
 
-enum Plan : uint8_t { P_IDLE = 0, P_FULL = 1 };
+enum Plan : uint8_t { P_IDLE = 0, P_FULL = 1, P_HOST = 2 };   // P_HOST: companion mode, the 5 GHz part of the host's plan
 static bool open = false;                    // the UART is ours
 static bool present = false;                 // a C5 answered and still does
 static bool hasBle = false;                  // its firmware can scan Bluetooth LE
@@ -32,7 +34,7 @@ static Plan want = P_IDLE, run = P_IDLE;     // asked for, and confirmed by the 
 static bool regionUs = true;
 static uint32_t lines = 0, bad = 0, nets = 0, bles = 0, sweeps = 0, sweepMs = 0, capDropped = 0;
 static uint32_t lastLine = 0, lastSend = 0, askedAt = 0, openAt = 0;
-static uint32_t planVer = 0; static Plan asked = P_IDLE; static bool askedUs = true;
+static uint32_t planVer = 0, askedVer = 0; static Plan asked = P_IDLE; static bool askedUs = true;
 static char line[256]; static int len = 0; static bool over = false;
 
 static void send(const char* s) { Serial2.print(s); Serial2.print('\n'); lastSend = millis(); }
@@ -90,6 +92,10 @@ static void handle(char* s) {
       if (n < 12) break;
       uint8_t b[6]; char ss[33]; if (!macOf(f[3], b, true) || !nameOf(f[11], ss, sizeof ss)) { bad++; break; }
       nets++; int rssi = atoi(f[4]); uint32_t age = strtoul(f[2], nullptr, 10), fl = strtoul(f[10], nullptr, 16);
+      if (node::want) {                      // the cap says how old it is, give or take half its sweep: not exact
+        node::net(b, (const uint8_t*)ss, strlen(ss), atoi(f[7]), atoi(f[8]), atoi(f[9]), fl & 0x1ff, atoi(f[5]), rssi, millis() - age, millis() - age, false);
+        if (pclink::on && ss[0] && !isIgnoredSSID(ss)) netMatch(b, ss, (int8_t)rssi);
+        break; }
       wd::captureNet(b, ss, (uint8_t)atoi(f[7]), (uint8_t)atoi(f[5]), (int8_t)rssi, millis() - age, fl & 2);
       if (ss[0] && !isIgnoredSSID(ss)) netMatch(b, ss, (int8_t)rssi);
       break; }
@@ -107,10 +113,15 @@ static void handle(char* s) {
 static void apply(Plan p, bool us) {
   char b[64]; asked = p; askedUs = us; askedAt = millis();
   send("#STOP"); if (p == P_IDLE) return;
+  if (p == P_HOST) {                         // ours has Bluetooth and 2.4 GHz: the cap keeps to 5
+    const node::Plan& h = node::plan; askedVer = h.ver;
+    snprintf(b, sizeof b, "#PLAN,%lu,%s,1,%lx,%u,%u,%u,0", (unsigned long)++planVer, h.cc, (unsigned long)h.g5, h.amin, h.amax, h.pas);
+    send(b); send("#START"); return; }
   snprintf(b, sizeof b, "#PLAN,%lu,%s,0,0,30,80,110,%d", (unsigned long)++planVer, us ? "US" : "DE", hasBle ? 1 : 0);   // 0,0 = every allowed channel of both bands
   send(b); send("#START");
 }
 static void tick() {
+  node::hasCap5 = present;
   if (!open) return;
   // Queue nearly full: leave the lines in the UART buffer until the card has caught up.
   while (Serial2.available() && (!wd::on || wd::queued() < wd::WN - 8)) {
@@ -127,12 +138,13 @@ static void tick() {
   if (now - lastLine > 25000) { Serial.println("[scout] cap stopped answering"); present = false; run = P_IDLE; openAt = now; uiDirty = true; return; }
   if (gps::S.hasPos) regionUs = gps::S.lon > -170 && gps::S.lon < -30;
   // Wait for the first position (nothing could be saved, and the region is not known), then keep going through gaps.
-  want = !wd::on || !gps::S.hasPos ? P_IDLE : P_FULL;
-  bool same = want == run && (want == P_IDLE || regionUs == askedUs);
-  if (!same && (want != asked || regionUs != askedUs || now - askedAt > 2000)) apply(want, regionUs);
+  if (node::want) want = node::plan.g5 & 1 ? P_IDLE : P_HOST;
+  else want = !wd::on || !gps::S.hasPos ? P_IDLE : P_FULL;
+  bool same = want == run && (want == P_IDLE || (want == P_HOST ? askedVer == node::plan.ver : regionUs == askedUs));
+  if (!same && (want != asked || (want == P_HOST ? askedVer != node::plan.ver : regionUs != askedUs) || now - askedAt > 2000)) apply(want, regionUs);
   if (now - lastSend > 8000) send("#HELLO"); // the cap leaves the session after 30 quiet seconds
 }
 
 }  // namespace scout
-// Something here may be sending probe requests: FUD's own scans (Silent OFF) or the cap's.
-static bool txOn() { return !silentMode || scout::run == scout::P_FULL; }
+// Something here may be sending probe requests: FUD's own scans (Silent OFF), the cap's, or a host's plan.
+static bool txOn() { return !silentMode || scout::run != scout::P_IDLE || node::running; }
