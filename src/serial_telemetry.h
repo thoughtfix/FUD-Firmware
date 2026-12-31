@@ -69,6 +69,9 @@ static void dumpState() {
   Serial.printf("[state] fw %s screen=%s radio=%c muted=%d sound=%s cc=%d nrf=%d\n",
                 FUD_VERSION, MODE_NAMES[mode], activeRadio, muted ? 1 : 0, SOUND_NAMES[soundMode],
                 ccPresent ? 1 : 0, nrfPresent ? 1 : 0);
+#ifdef FUD_BENCH
+  { TaskHandle_t t = xTaskGetHandle("ipc0"); if (t) Serial.printf("[state] ipc0 stack never used: %u bytes\n", (unsigned)uxTaskGetStackHighWaterMark(t)); }
+#endif
   Serial.printf("[state] display on=%d lock=%d shake=%s bright=%u sleep=%s\n", displayOn ? 1 : 0, screenLock ? 1 : 0, SHAKE_NAMES[shakeIdx], (unsigned)userBright, SCROFF_NAMES[scrOffIdx]);
   Serial.printf("[state] up=%lus heap=%u min=%u maxblk=%u reset=%d\n",
                 (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),

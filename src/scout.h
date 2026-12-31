@@ -11,12 +11,10 @@
 //   an idle session         nothing
 //   passive channels only   nothing
 //   all channels            probe requests, like any active Wi-Fi scan
-// So FUD keeps a session open all the time the cap is there, which is what keeps it silent, and the
-// scan follows FUD's Silent setting:
-//   Silent ON    5 GHz channels 52 to 144 (the cap always scans these by listening only), and 12, 13
-//                where they are allowed. The cap has no listen-only scan of the other channels.
-//   Silent OFF   every channel of both bands, about 3 s a round.
-// It scans only while wardriving with a GPS position, idle otherwise.
+// So FUD keeps a session open all the time the cap is there, which is what keeps it silent, and
+// scans only while wardriving with a GPS position: every allowed channel of both bands, about 3 s a
+// round. Fitting the cap is the choice to scan with it, so FUD's Silent setting does not limit it:
+// Silent is about FUD's own radio. The screen shows TX while the cap scans.
 //
 // The loop runs this (tick). Networks go to wd::captureNet and to FUD's own matching (netMatch).
 // Included from main.cpp after wardrive.h, gps.h and netMatch.
@@ -24,7 +22,7 @@
 
 namespace scout {
 
-enum Plan : uint8_t { P_IDLE = 0, P_LISTEN = 1, P_FULL = 2 };
+enum Plan : uint8_t { P_IDLE = 0, P_FULL = 1 };
 static bool open = false;                    // the UART is ours
 static bool present = false;                 // a C5 answered and still does
 static bool hasBle = false;                  // its firmware can scan Bluetooth LE
@@ -109,8 +107,7 @@ static void handle(char* s) {
 static void apply(Plan p, bool us) {
   char b[64]; asked = p; askedUs = us; askedAt = millis();
   send("#STOP"); if (p == P_IDLE) return;
-  const char* ch = p == P_FULL ? "0,0" : us ? "1,1fffe0" : "3000,fffe0";   // bit masks: 0 = all allowed, 1 = skip the band
-  snprintf(b, sizeof b, "#PLAN,%lu,%s,%s,30,80,110,%d", (unsigned long)++planVer, us ? "US" : "DE", ch, hasBle ? 1 : 0);
+  snprintf(b, sizeof b, "#PLAN,%lu,%s,0,0,30,80,110,%d", (unsigned long)++planVer, us ? "US" : "DE", hasBle ? 1 : 0);   // 0,0 = every allowed channel of both bands
   send(b); send("#START");
 }
 static void tick() {
@@ -130,10 +127,12 @@ static void tick() {
   if (now - lastLine > 25000) { Serial.println("[scout] cap stopped answering"); present = false; run = P_IDLE; openAt = now; uiDirty = true; return; }
   if (gps::S.hasPos) regionUs = gps::S.lon > -170 && gps::S.lon < -30;
   // Wait for the first position (nothing could be saved, and the region is not known), then keep going through gaps.
-  want = !wd::on || !gps::S.hasPos ? P_IDLE : silentMode ? P_LISTEN : P_FULL;
+  want = !wd::on || !gps::S.hasPos ? P_IDLE : P_FULL;
   bool same = want == run && (want == P_IDLE || regionUs == askedUs);
   if (!same && (want != asked || regionUs != askedUs || now - askedAt > 2000)) apply(want, regionUs);
   if (now - lastSend > 8000) send("#HELLO"); // the cap leaves the session after 30 quiet seconds
 }
 
 }  // namespace scout
+// Something here may be sending probe requests: FUD's own scans (Silent OFF) or the cap's.
+static bool txOn() { return !silentMode || scout::run == scout::P_FULL; }
