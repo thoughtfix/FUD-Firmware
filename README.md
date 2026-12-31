@@ -40,7 +40,7 @@ turns on the matching screen layout, controls, and features.
 
 FUD finds the RF board, the SD card and the GPS on its own at boot, and shows only
 the menus the hardware can use. Nothing to configure. The combinations below were
-tested on v0.69b, the Scout Cap on v0.71b.
+tested on v0.69b, the Scout Cap on v0.72b.
 
 | Setup | WiFi + Bluetooth detection | Sub-GHz and 2.4 GHz radios | SD log | Wardriving (with a GPS) |
 |---|---|---|---|---|
@@ -231,7 +231,7 @@ The keyboard does the same jobs as the StickS3's buttons, one key each. Press
 | L | Lock the screen. Any key wakes it |
 | H | Help: every key on one screen |
 
-The header shows what is on: TX while Silent is off, WD while wardriving, MUTE,
+The header shows what is on: TX while Silent is off or a Scout Cap is scanning, WD while wardriving, MUTE,
 and the radio letter. Screens with special keys, like TV-B-Gone, name them
 along the bottom.
 
@@ -328,6 +328,7 @@ Cardputer ADV).
 - **Silent:** ON by default. WiFi scans stay passive: FUD listens and sends no
   probe requests. Turning it OFF shows a warning first, because active probes let
   nearby receivers log the device, and a red TX stays on screen while it is off.
+  It covers FUD's own WiFi. A Scout Cap scans actively while wardriving, see Wardrive below.
 - **Radios:** CYCLE (default) or ALL. One radio at a time, or all of them at
   once. See "How Zuse scans" above.
 - **SD Log** (when a card was found at boot): ON by default. See below.
@@ -421,12 +422,11 @@ before powering on.
   per session). Nothing is saved without a GPS fix.
   - With a **Pingequa Scout Cap** on the Cardputer ADV, the cap's ESP32-C5 scans
     WiFi while the Cardputer listens for Bluetooth, and 5 GHz networks are saved
-    too. What it covers follows the Silent setting. Silent OFF: every channel of
-    both bands, about every 3 seconds, sending probe requests like any active scan.
-    Silent ON: only 5 GHz channels 52 to 144, which the cap scans by listening
-    alone; the Cardputer covers 2.4 GHz, and 5 GHz channels 36 to 48 and 149 to 165
-    are not heard. The bottom line of the screen says which. The cap starts once
-    there is a GPS position. Channels follow US rules in the Americas and German
+    too: every allowed channel of both bands, about every 3 seconds. Fitting the cap is
+    the switch. It scans the same with Silent ON or OFF, and it sends probe requests
+    like any active scan, so nearby receivers can log it; a red TX shows while it
+    does. For a wardrive that sends nothing, take the cap off (you then need a
+    GPS on the Grove port). The cap starts once there is a GPS position. Channels follow US rules in the Americas and German
     rules elsewhere. The cap keeps its stock firmware (tested with 0.2.0).
   - Left alone, the cap's stock firmware scans on its own and broadcasts what it
     finds over ESP-NOW. FUD stops that within a few seconds of power-on and keeps it

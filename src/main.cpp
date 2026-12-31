@@ -26,7 +26,7 @@ static const Board* B=&BOARD_STICKS3;
 // nullptr on a board without a known IR pin: TV-B-Gone then sends nothing.
 IRsend* irTx=nullptr;
 
-#define FUD_VERSION "v0.71b"
+#define FUD_VERSION "v0.72b"
 #include "facevec.h"   // vector Zuse, backported from FUD-Deck (thoughtfix, GPL-3.0)
 
 // Colors come from the theme (Settings > Theme). AMBER is the foreground whatever its hue, BG the
@@ -1017,8 +1017,8 @@ static void drawIdle(){
     g.setTextSize(2); g.drawString("SCAN",6,140);
     { char rc[2]={(char)activeRadio,0}; g.drawString(rc,84,140); }
     if(bt::on) g.drawString("BT",102,140);   // battery test logging
-    else if(pclink::on && silentMode) g.drawString("PC",102,140);   // linked to a computer
-    if(!silentMode){ g.setTextColor(LK_RED,bg); g.drawString("TX",104,140); g.setTextColor(fg,bg); }   // Silent is OFF
+    else if(pclink::on && !txOn()) g.drawString("PC",102,140);   // linked to a computer
+    if(txOn()){ g.setTextColor(LK_RED,bg); g.drawString("TX",104,140); g.setTextColor(fg,bg); }   // Silent is OFF, or the cap scans
     battGlyph(g,6,167,bat,chg);
     g.setTextSize(1); g.setTextColor((bat>=0&&bat<15&&!chg)?LK_RED:fg,bg);
     snprintf(b,sizeof(b),"%d%%",bat); g.drawString(b,31,168);
@@ -1319,13 +1319,14 @@ template<class G> static void headerL(G& g,const char* title,uint16_t tc=AMBER){
   g.fillRect(0,0,240,HDR_L,BG);
   g.setTextSize(1); g.setFont(&fonts::FreeSansBold9pt7b); g.setTextColor(tc,BG); g.setTextDatum(middle_left);
   battGlyph(g,216,3,M5.Power.getBatteryLevel(),M5.Power.isCharging());
-  char r[32]; snprintf(r,sizeof(r),"%s%s%s%s%s%s%c",pclink::on?"PC  ":"",screenLock?"LOCK  ":"",silentMode?"":"TX  ",wd::on?"WD  ":"",bt::on?"BT  ":"",muted?"MUTE  ":"",(char)activeRadio);   // TX = Silent OFF, WD = wardriving, BT = battery test
+  char r[32]; snprintf(r,sizeof(r),"%s%s%s%s%s%s%c",pclink::on?"PC  ":"",screenLock?"LOCK  ":"",txOn()?"TX  ":"",wd::on?"WD  ":"",bt::on?"BT  ":"",muted?"MUTE  ":"",(char)activeRadio);   // TX = Silent OFF or the cap scanning, WD = wardriving, BT = battery test
   // Title: if it would run into the markers, drop its tail after a double space ("STATUS  v0.69b").
   g.setFont(&fonts::Font2); int room=210-g.textWidth(r)-8; g.setFont(&fonts::FreeSansBold9pt7b);
   char t[32]; snprintf(t,sizeof(t),"%s",title);
   if(g.textWidth(t)+3>room){ char* sp=strstr(t,"  "); if(sp) *sp=0; }
+  if(g.textWidth(t)+3>room) g.setFont(&fonts::Font2);   // still too long (WARDRIVE with TX, WD and MUTE): smaller
   g.drawString(t,3,HDR_L/2);
-  g.setFont(&fonts::Font2); g.setTextColor((muted||!silentMode)?LK_RED:DIM_L,BG); g.setTextDatum(middle_right); g.drawString(r,210,HDR_L/2);
+  g.setFont(&fonts::Font2); g.setTextColor((muted||txOn())?LK_RED:DIM_L,BG); g.setTextDatum(middle_right); g.drawString(r,210,HDR_L/2);
   g.setFont(&fonts::Font0); g.setTextDatum(top_left);
   g.drawFastHLine(0,HDR_L-1,240,DIM_L);
 }
@@ -1652,7 +1653,8 @@ static void drawSilentWarnL(){
   auto& g=pcL; g.setFont(&fonts::Font2); g.setTextColor(AMBER,BG); g.setTextDatum(top_left);
   static const char* W[]={"Wi-Fi scans will send probe requests.","Nearby receivers can log this device","being here, and where.","Bluetooth stays listen-only."};
   static const char* D[]={"Saves every Wi-Fi network and","Bluetooth device heard, with its","GPS position, to the SD card.","It shows where you went. Never sent."};
-  for(int i=0;i<4;i++) g.drawString((w?D:W)[i],4,HDR_L+6+i*18);
+  static const char* C[]={"Saves Wi-Fi and Bluetooth heard,","with GPS position, to the SD card.","It shows where you went. Never sent.","The cap sends Wi-Fi probe requests."};
+  for(int i=0;i<4;i++) g.drawString((w?(scout::present?C:D):W)[i],4,HDR_L+6+i*18);
   if(B->cardputer) hintL(w?"Enter = start    Esc = cancel":"Enter = turn off    Esc = keep silent");
   else hintL(w?"hold FRONT = start   SIDE = cancel":"hold FRONT = turn off   SIDE = keep");
   g.pushSprite(0,0);
@@ -1691,7 +1693,6 @@ static void drawWardriveL(){
   g.setTextColor(DIM_L,BG);
   if(scout::present && (wd::startMs && (millis()/4000)%2==0)){   // the cap: what it covers, every other 4 s
     if(scout::run==scout::P_FULL) snprintf(b,sizeof b,"cap: 2.4 + 5 GHz   5G nets %lu",(unsigned long)wd::n5);
-    else if(scout::run==scout::P_LISTEN) snprintf(b,sizeof b,"cap: 5G ch 52-144 (Silent)  %lu",(unsigned long)wd::n5);
     else snprintf(b,sizeof b,"cap: waiting for a GPS fix");
     fitString(g,b,4,HDR_L+84,232); }
   else if(wd::lastName[0]){ snprintf(b,sizeof b,"last: %s",wd::lastName); fitString(g,b,4,HDR_L+84,232); }
