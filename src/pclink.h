@@ -40,14 +40,15 @@ static const char* hex(const char* s, char* out, size_t cap) {
 static const char* abilities(char* out, size_t cap) {
   const char* parts[] = {"wifi", "ble", ccPresent ? "cc1101" : nullptr, ccPresent ? "433" : nullptr, ccPresent ? "915" : nullptr,
                          nrfPresent ? "nrf24" : nullptr, B->sdCs >= 0 && sdlog::cardOk ? "sd" : nullptr,
-                         B->irTx >= 0 ? "ir" : nullptr, gps::S.seen ? "gps" : nullptr, B->cardputer ? "keyboard" : nullptr, "screen", "companion"};
+                         B->irTx >= 0 ? "ir" : nullptr, gps::S.seen ? "gps" : nullptr, B->cardputer ? "keyboard" : nullptr, "screen", "companion",
+                         node::hasCap5 ? "scout" : nullptr};
   size_t n = 0; out[0] = 0;
   for (const char* p : parts) if (p) n += snprintf(out + n, n < cap ? cap - n : 0, "%s%s", n ? "+" : "", p);
   return out;
 }
 
 static void hello() {
-  char a[96];
+  char a[112];
   send("H,fud,%s,%d,%s,%d,%d,%s", FUD_VERSION, PROTO, B->name, ccPresent ? 1 : 0, nrfPresent ? 1 : 0, abilities(a, sizeof a));
 }
 

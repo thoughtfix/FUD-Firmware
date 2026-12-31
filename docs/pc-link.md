@@ -52,7 +52,7 @@ named "Flipper Bob", heard over Bluetooth at -61 dBm, high confidence, worth an 
 
 ## What the board can do
 
-The last field of `H` lists what FUD found at boot, joined by `+`. Offer what is listed and leave out the rest:
+The last field of `H` lists what FUD found, joined by `+`. A Scout Cap or a GPS can join it a little after boot. Offer what is listed and leave out the rest:
 a waterfall needs `cc1101` or `nrf24`, and a map of detections needs a `gps`, on the device or on the computer.
 
 | Name | Means |
@@ -69,6 +69,7 @@ a waterfall needs `cc1101` or `nrf24`, and a map of detections needs a `gps`, on
 | `keyboard` | a keyboard, as on the Cardputer ADV |
 | `screen` | a screen of its own |
 | `companion` | [companion mode](companion.md): it can also be a plain radio for the computer, networks and all. That one transmits |
+| `scout` | a Pingequa Scout Cap answers: 5 GHz networks in companion mode, and its GPS |
 
 A Cardputer ADV with no RF board and an SD card, for example:
 
@@ -118,7 +119,7 @@ at the end instead, so skip what you do not know.
 | FUD | Protocol | Changes |
 |---|---|---|
 | v0.70b | 1 | the PC link, with the abilities field in `H` |
-| v0.80b | 1 | the `P` line and the `companion` ability. The first answers after opening the port are no longer lost |
+| v0.80b | 1 | the `P` line, and the `companion` and `scout` abilities. The first answers after opening the port are no longer lost |
 
 A program that also meets FUD builds without the abilities field can still judge the board by the `H` fields before
 it: `cc1101` means `433` and `915`, `nrf24` means `nrf24`, and every FUD has `wifi` and `ble`.
